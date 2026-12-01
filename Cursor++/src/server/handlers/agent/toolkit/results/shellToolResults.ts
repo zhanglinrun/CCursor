@@ -36,6 +36,7 @@ export function buildShellToolResult(
     stdout: string
     stderr: string
     exitCode: number
+    signal?: string
     cwd?: string
     localExecutionTimeMs?: number
     rejected?: { reason?: string }
@@ -105,7 +106,7 @@ export function buildShellToolResult(
   // 超阈值时 output(interleaved) 置空、改填 head/tail/elided,与官方 co 累加器一致。
   const truncation = buildOutputTruncation(combined)
 
-  if (state.exitCode === 0) {
+  if (state.exitCode === 0 && !state.signal) {
     return {
       result: {
         case: 'success',
@@ -133,6 +134,7 @@ export function buildShellToolResult(
         stderr: state.stderr,
         output: truncation ? '' : combined,
         exitCode: state.exitCode | 0,
+        ...(state.signal ? { signal: state.signal } : {}),
         localExecutionTimeMs: num(state.localExecutionTimeMs),
         ...(truncation ?? {}),
       },
@@ -153,6 +155,7 @@ export function normalizeShellToolResult(
       ...(typeof value.stdout === 'string' ? { stdout: value.stdout } : {}),
       ...(typeof value.stderr === 'string' ? { stderr: value.stderr } : {}),
       exitCode: num(value.exitCode) | 0,
+      ...(typeof value.signal === 'string' && value.signal ? { signal: value.signal } : {}),
       ...(value.localExecutionTimeMs !== undefined ? { localExecutionTimeMs: num(value.localExecutionTimeMs) } : {}),
       ...(typeof value.interleavedOutput === 'string' ? { interleavedOutput: value.interleavedOutput } : {}),
       // 输出截断三元组 (客户端 > 10000 字符时下发),文本侧据此复刻 head/tail 渲染。
@@ -235,6 +238,7 @@ export function buildShellToolResultText(
     const head = str(value.outputHead)
     const tail = str(value.outputTail)
     const elided = num(value.elidedChars)
+    const signal = str(value.signal)
 
     // 截断态: 优先用官方 head/tail 表示。朴素的头部截断会丢掉尾部,
     // 而编译/测试类命令的报错通常正在尾部。
@@ -242,6 +246,7 @@ export function buildShellToolResultText(
       return [
         `command: ${str(value.command, str(input.command))}`,
         `exit_code: ${num(value.exitCode)}`,
+        signal ? `signal: ${signal}` : '',
         head ? `output (first ${head.length} chars):\n${head}` : '',
         elided > 0 ? `... [${elided} chars elided] ...` : '',
         tail ? `output (last ${tail.length} chars):\n${tail}` : '',
@@ -254,6 +259,7 @@ export function buildShellToolResultText(
     return truncate([
       `command: ${str(value.command, str(input.command))}`,
       `exit_code: ${num(value.exitCode)}`,
+      signal ? `signal: ${signal}` : '',
       stdout ? `stdout:\n${stdout}` : '',
       stderr ? `stderr:\n${stderr}` : '',
       !stdout && !stderr && output ? `output:\n${output}` : '',

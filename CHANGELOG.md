@@ -8,6 +8,19 @@ fork 基准为上游 `0.0.15`。README 只负责「这是什么 / 怎么装 / �
 
 ---
 
+## 0.1.14 — Grok Build 改名前向兼容、Agent 稳定性修复与拓扑守卫 fail-closed 加固
+
+- **Grok Build 改名前向兼容**（保持现有 `Cursor` 路径优先）：
+  - `installer/src/detect.js`、`Cursor++/src/server/database/sqlite.ts` 与 `scripts/release.mjs` 新增对 `Grok Build` / `grok-build` / `GrokBuild` 跨平台安装路径、用户扩展目录与运行进程检测的兼容；
+  - `Cursor++/src/routing-restart.ts` 放行 `Grok Build` / `GrokBuild` 可执行文件并在 macOS 自动探测 `Contents/MacOS/{Cursor,Grok Build,GrokBuild}`，避免后续正式改名包后一键「重新注入」失效；
+  - 汉化词典同步补入 3.32.24 新增的 `Grok Build` 界面文案（共 5,178 条）。
+- **修复失败重试时 `AskQuestion` 问卷重复弹出**：
+  - `conversationRuntime.ts` 的 `extractCompletedToolCall` 在持久化 checkpoint 步骤时补回 `toolCallId: msg.value.callId`，确保客户端按 checkpoint 重建气泡时能正确匹配本地 `AskQuestion` 气泡。
+- **修复 Shell 流异常关闭被误报为 `exitCode = 0` 成功**：
+  - `execRuntime.ts` 与 `shellToolResults.ts` 改为显式区分「未收到退出码且非后台/拒绝/权限不足」的未知结果态：客户端已断连时抛出不可重试的 `Shell execution outcome unknown` 错误（`conversationRuntime.ts` 直接透传该 `ConnectError`），客户端仍在线时以失败结果（`exitCode = -1` 附说明文案）回报给模型以保留历史与缓存前缀，同时透传并序列化 `signal` 字段。
+- **Agent Host 拓扑守卫与门闩改为 fail-closed**：
+  - `agent-host-topology.js` 与 `patch-agent-host-gate.js` 在检测到 `[CursorAgentHostEnablementService]` 存在但拓扑赋值字段再次改名时显式报错（不再当作 pre-3.13 静默跳过），防止远端窗口悄悄绕过 BYOK；真正的 pre-3.13 版本仍正常跳过。
+
 ## 0.1.13 — 新增 Cursor 运行时界面汉化与侧栏底栏精简
 
 - 新增 **Cursor 界面汉化（运行时 DOM 热切换）**：

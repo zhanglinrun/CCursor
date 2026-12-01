@@ -4,7 +4,9 @@ import type { LLMContentBlock, LLMMessage } from '../llm/types'
 import type { ReadContextState } from './contextCatalog'
 import type { AgentSession } from './session'
 import type { ToolResultEnvelope } from './toolResults'
+import { ErrorDetails_Error } from '../../gen/aiserver_v1_shared_pb'
 import { logger } from '../../logger'
+import { makeByokConnectError } from '../errors'
 import { registerBackgroundJob } from './session'
 import { shellToolCallStderrDelta, shellToolCallStdoutDelta } from './stream'
 import { finalizeToolCall } from './toolLifecycle'
@@ -18,6 +20,8 @@ import {
   waitForExecStreamCloseWithHeartbeat,
   waitForShellExecEventWithHeartbeat,
 } from './wait'
+
+const SHELL_OUTCOME_UNKNOWN_DETAIL = 'The Shell stream closed without an exit status or another terminal result. The command may already have executed. Check its output and effects before running it again.'
 
 /**
  * 归一化 ShellBackgroundReason(toJson 后可能是 enum 字符串名或数字)。
@@ -65,7 +69,8 @@ export async function* finalizeExecTool(params: {
   if (params.cursorToolType === 'shellToolCall') {
     let stdout = ''
     let stderr = ''
-    let exitCode = 0
+    let exitCode: number | undefined
+    let signal: string | undefined
     let cwd = ''
     let localExecTime = 0
     let rejected: { reason?: string } | undefined
@@ -135,6 +140,8 @@ export async function* finalizeExecTool(params: {
           const exit = ss.exit as Record<string, unknown>
           cwd = typeof exit.cwd === 'string' ? exit.cwd : ''
           localExecTime = typeof exit.localExecutionTimeMs === 'number' ? exit.localExecutionTimeMs : 0
+          signal = typeof exit.signal === 'string' && exit.signal ? exit.signal : undefined
+          // Protobuf JSON omits the default code 0 on a valid exit frame.
           exitCode = typeof exit.code === 'number' ? (exit.code | 0) : 0
           done = true
         }
@@ -164,6 +171,22 @@ export async function* finalizeExecTool(params: {
       yield* processShellMessage(shellMsg)
     }
 
+    const outcomeUnknown = exitCode === undefined && !rejected && !permissionDenied && !backgrounded
+    if (outcomeUnknown) {
+      if (params.session.closed) {
+        throw makeByokConnectError({
+          errorCode: ErrorDetails_Error.CUSTOM,
+          title: 'Shell execution outcome unknown',
+          detail: SHELL_OUTCOME_UNKNOWN_DETAIL,
+          isRetryable: false,
+          additionalInfo: { toolName: params.toolName, callId: params.callId, execMessageId: String(params.execMessageId) },
+        })
+      }
+      logger.warn({ tool: params.toolName, callId: params.callId, execMessageId: params.execMessageId }, '[TOOL] shell stream closed without an exit status; reported as a failed call')
+      stderr += `${stderr ? '\n' : ''}${SHELL_OUTCOME_UNKNOWN_DETAIL}`
+      exitCode = -1
+    }
+
     const finalized = finalizeToolCall({
       roundContext: params.roundContext,
       messages: params.messages,
@@ -174,7 +197,8 @@ export async function* finalizeExecTool(params: {
       rawToolResult: buildShellToolResult(params.input, {
         stdout,
         stderr,
-        exitCode,
+        exitCode: exitCode ?? 0,
+        signal,
         cwd,
         localExecutionTimeMs: localExecTime,
         rejected,

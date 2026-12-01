@@ -3,14 +3,15 @@ import type { LLMMessage, LLMToolResultBlock } from '../handlers/llm/types'
 import { create, fromBinary, toBinary, toJson } from '@bufbuild/protobuf'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { closeAgentDatabase, resetAgentDatabaseForTests } from '../database/sqlite'
-import { AgentClientMessageSchema, AgentServerMessageSchema } from '../gen/agent_v1_pb'
-import { resetBlobCacheForTests } from '../handlers/agent/blobStore'
+import { AgentClientMessageSchema, AgentServerMessageSchema, ConversationStepSchema } from '../gen/agent_v1_pb'
+import { getCachedBlob, resetBlobCacheForTests } from '../handlers/agent/blobStore'
 import { handleConversationRun } from '../handlers/agent/conversationRuntime'
 import { getCursorAgentTools } from '../handlers/agent/cursorTools'
 import { buildMessages, parseRunRequest } from '../handlers/agent/protocol'
 import { createEphemeralSession, markSessionClosed, pushSessionMessage } from '../handlers/agent/session'
 import { filterToolsForMode } from '../handlers/agent/toolkit/types'
 import { runToolCall } from '../handlers/agent/toolRuntime'
+import { readTurnBaseline } from '../handlers/agent/turnTracker'
 import { resolveProviderRuntime } from '../handlers/llm'
 import { anthropicStateStrategy } from '../handlers/llm/stateStrategy'
 
@@ -66,10 +67,10 @@ function runtime(isSubagent: boolean, dynamic = false) {
   return { session, iterator, pendingToolResults }
 }
 
-function responseMessage(result: Record<string, unknown>) {
+function responseMessage(result: Record<string, unknown>, id = 7) {
   const message = create(AgentClientMessageSchema, {
     message: { case: 'interactionResponse', value: {
-      id: 7,
+      id,
       result: { case: 'askQuestionInteractionResponse', value: { result } },
     } },
   } as any)
@@ -145,8 +146,8 @@ it.each([
     expect(run.pendingToolResults[0].content).toContain('"b"')
 })
 
-it('passes subagent identity to execution so a stale model question cannot suspend the conversation', async () => {
-  const parsed = parsedRun(true)
+it.each([false, true])('persists AskQuestion call IDs in checkpoint steps (subagent=%s)', async (isSubagent) => {
+  const parsed = parsedRun(isSubagent)
   const route = resolveProviderRuntime(parsed.modelId)
   const requests: Parameters<typeof route.provider.stream>[0][] = []
   vi.spyOn(route.provider, 'stream').mockImplementation(async function* (request) {
@@ -157,24 +158,43 @@ it('passes subagent identity to execution so a stale model question cannot suspe
       yield { type: 'done', stopReason: 'tool_use', usage: { inputTokens: 100, outputTokens: 20 } }
     }
     else {
-      yield { type: 'text_delta', text: 'Synthetic unresolved decision returned to parent.' }
+      yield { type: 'text_delta', text: 'Synthetic question handled.' }
       yield { type: 'done', stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 20 } }
     }
   })
-  const session = createEphemeralSession('synthetic-subagent-conversation')
+  const session = createEphemeralSession('synthetic-question-conversation')
   const iterator = handleConversationRun(parsed, session)
   const frames: AgentServerMessage[] = []
   try {
     for await (const frame of iterator) {
       frames.push(frame)
-      expect(frame.message.case).not.toBe('interactionQuery')
+      if (frame.message.case === 'interactionQuery') {
+        expect(isSubagent).toBe(false)
+        pushSessionMessage(session, responseMessage({ result: {
+          case: 'success',
+          value: { answers: [{ questionId: 'q1', selectedOptionIds: ['b'] }] },
+        } }, frame.message.value.id))
+      }
     }
   }
   finally {
     markSessionClosed(session)
   }
   expect(requests).toHaveLength(2)
-  expect(requests[0].tools?.some(tool => tool.name === 'AskQuestion')).toBe(false)
-  expect(JSON.stringify(requests[1].messages)).toContain('Do not retry AskQuestion')
-  expect(frames.some(frame => frame.message.case === 'conversationCheckpointUpdate')).toBe(true)
+  if (isSubagent) {
+    expect(requests[0].tools?.some(tool => tool.name === 'AskQuestion')).toBe(false)
+    expect(JSON.stringify(requests[1].messages)).toContain('Do not retry AskQuestion')
+  }
+
+  const checkpoint = frames.filter(frame => frame.message.case === 'conversationCheckpointUpdate').at(-1)?.message
+  if (checkpoint?.case !== 'conversationCheckpointUpdate')
+    throw new Error('Expected a conversation checkpoint')
+  const turn = readTurnBaseline(Buffer.from(checkpoint.value.turns[0]).toString('utf8'))
+  const steps = turn?.stepBlobIds.map(id => fromBinary(ConversationStepSchema, Buffer.from(getCachedBlob(id)!, 'base64')))
+  expect(steps).toContainEqual(expect.objectContaining({
+    message: { case: 'toolCall', value: expect.objectContaining({
+      toolCallId: 'synthetic-question-call',
+      tool: expect.objectContaining({ case: 'askQuestionToolCall' }),
+    }) },
+  }))
 })

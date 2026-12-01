@@ -18,13 +18,15 @@ import * as acorn from 'acorn';
 import {
   AGENT_HOST_GATE_MARKER,
   checkAgentHostGatePatch,
+  hasAgentHostGateAnchor,
   inspectAgentHostGatePatch,
   isAgentHostGateFullyPatched,
   isAgentHostGatePatched,
   needsAgentHostGatePatch,
   patchAgentHostGate,
+  prepareAgentHostGatePatch,
 } from '../src/patch-agent-host-gate.js';
-import { guardAgentHostTopology, TOPOLOGY_MARKER } from '../src/agent-host-topology.js';
+import { guardAgentHostTopology, hasAgentHostTopology, TOPOLOGY_MARKER } from '../src/agent-host-topology.js';
 
 /** 模拟 3.23.12 压缩产物中的 enablement service 片段 */
 const FIXTURE_WITH_ANCHOR = '/*header*/'
@@ -127,7 +129,11 @@ test('RHS wrapped by the topology guard is replaced whole (no dangling paren)', 
   finally { cleanup(dir); }
 });
 
-test('skips builds without the anchor (pre-3.23)', () => {
+test('skips pre-3.13 builds without a service anchor or known assignment', () => {
+  assert.equal(hasAgentHostTopology(FIXTURE_NO_ANCHOR), false);
+  assert.equal(hasAgentHostGateAnchor(FIXTURE_NO_ANCHOR), false);
+  assert.deepEqual(guardAgentHostTopology(FIXTURE_NO_ANCHOR, 'desktop'), { source: FIXTURE_NO_ANCHOR, changed: false });
+  assert.deepEqual(prepareAgentHostGatePatch(FIXTURE_NO_ANCHOR, 'desktop'), { source: FIXTURE_NO_ANCHOR });
   const { dir, paths } = makePaths(FIXTURE_NO_ANCHOR, null);
   try {
     assert.equal(needsAgentHostGatePatch(paths), false);
@@ -136,6 +142,21 @@ test('skips builds without the anchor (pre-3.23)', () => {
     assert.equal(readFileSync(paths.workbenchJs, 'utf-8'), FIXTURE_NO_ANCHOR);
   }
   finally { cleanup(dir); }
+});
+
+test('fails closed when the service has an unrecognized topology field', (t) => {
+  const source = FIXTURE_WITH_ANCHOR.replaceAll('_agentHostEnabled', '_newTopologyFlag');
+  const error = /\[CursorAgentHostEnablementService\] found without a recognized topology assignment \(installer needs update\)/;
+  assert.equal(hasAgentHostTopology(source), true);
+  assert.equal(hasAgentHostGateAnchor(source), true);
+  assert.throws(() => guardAgentHostTopology(source, 'desktop'), error);
+  assert.throws(() => prepareAgentHostGatePatch(source, 'desktop'), error);
+
+  const { dir, paths } = makePaths(source, null);
+  t.after(() => cleanup(dir));
+  assert.equal(checkAgentHostGatePatch(paths), false);
+  assert.throws(() => patchAgentHostGate(paths), error);
+  assert.equal(readFileSync(paths.workbenchJs, 'utf-8'), source);
 });
 
 test('inspect + check report per-target state', () => {

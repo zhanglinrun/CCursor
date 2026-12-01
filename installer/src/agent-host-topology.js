@@ -31,7 +31,7 @@ import * as acorn from 'acorn';
 
 export const TOPOLOGY_MARKER = '__byokAgentHostTopology';
 const ASSIGN_NEEDLES = ['this._agentHostEnabled=', 'this._topologyEnabled='];
-const SERVICE_ANCHOR = '[CursorAgentHostEnablementService]';
+export const SERVICE_ANCHOR = '[CursorAgentHostEnablementService]';
 
 export function findAgentHostAssignment(source, needles = ASSIGN_NEEDLES) {
   const matches = [];
@@ -71,7 +71,7 @@ function parseExpressionAt(source, offset, label, preserveParens = false) {
 
 /** 该 bundle 是否带拓扑开关 (pre-3.13 无) */
 export function hasAgentHostTopology(source) {
-  return ASSIGN_NEEDLES.some(needle => source.includes(needle));
+  return ASSIGN_NEEDLES.some(needle => source.includes(needle)) || source.includes(SERVICE_ANCHOR);
 }
 
 export function isAgentHostTopologyGuarded(source) {
@@ -86,7 +86,12 @@ export function isAgentHostTopologyGuarded(source) {
  */
 export function locateTopologyRhs(source, label) {
   const found = findAgentHostAssignment(source);
-  if (!found) throw new Error(`${label}: agent host topology assignment not found`);
+  if (!found) {
+    if (source.includes(SERVICE_ANCHOR)) {
+      throw new Error(`${label}: ${SERVICE_ANCHOR} found without a recognized topology assignment (installer needs update)`);
+    }
+    throw new Error(`${label}: agent host topology assignment not found`);
+  }
   if (found.ambiguous) {
     throw new Error(`${label}: multiple agent host topology assignments (shape changed; installer needs update)`);
   }

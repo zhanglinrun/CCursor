@@ -65,6 +65,8 @@ for (const [key, value] of Object.entries({
   'Background Agents': '后台智能体',
   'Agents Window': '智能体窗口',
   'Cursor Settings': 'Cursor 设置',
+  'Grok Build Private Inference': 'Grok Build 私有推理',
+  'Replay Grok Build unboxing': '重放 Grok Build 引导',
   'Just now': '刚刚',
   'Free Plan': '免费套餐',
   'Last 7 Days': '最近 7 天',

@@ -49,7 +49,7 @@ import { existsSync, readFileSync, writeFileSync } from 'fs';
 import * as acorn from 'acorn';
 import { createBackup } from './backup.js';
 import { updateChecksums } from './checksum.js';
-import { findAgentHostAssignment } from './agent-host-topology.js';
+import { findAgentHostAssignment, SERVICE_ANCHOR } from './agent-host-topology.js';
 
 const TAG = 'agent-host-gate';
 
@@ -84,7 +84,7 @@ export function isAgentHostGatePatched(source) {
 
 /** 该 Cursor 版本是否带 `cursor_agent_host` 拓扑 (pre-3.23 无此锚点) */
 export function hasAgentHostGateAnchor(source) {
-  return typeof source === 'string' && FIELD_NEEDLES.some(needle => source.includes(needle));
+  return typeof source === 'string' && (FIELD_NEEDLES.some(needle => source.includes(needle)) || source.includes(SERVICE_ANCHOR));
 }
 
 /** 是否至少有一个目标仍需修补 (存在锚点且未打) */
@@ -122,7 +122,9 @@ export function inspectAgentHostGatePatch(paths) {
 /** 定位赋值点右侧表达式的 [start, end) */
 function locateRhs(code, label) {
   const found = findGateAssignment(code);
-  if (!found) return null;
+  if (!found) {
+    throw new Error(`[agent-gate] ${label}: ${SERVICE_ANCHOR} found without a recognized topology assignment (installer needs update)`);
+  }
   if (found.ambiguous) throw new Error(`[agent-gate] ${label}: multiple agent host topology assignments`);
   const { start: rhsStart } = found;
 
@@ -161,9 +163,6 @@ export function prepareAgentHostGatePatch(code, label, log) {
   }
 
   const rhs = locateRhs(code, label);
-  if (!rhs) {
-    throw new Error(`[agent-gate] ${label}: assignment anchor not found`);
-  }
   // 压缩产物里 RHS 必然很短且不含换行; 否则说明定位偏了, 宁可不改
   if (rhs.source.length > 200 || rhs.source.includes('\n')) {
     throw new Error(`[agent-gate] ${label}: RHS looks wrong ("${rhs.source.slice(0, 60)}")`);
@@ -230,7 +229,6 @@ export function checkAgentHostGatePatch(paths, log) {
     }
     try {
       const rhs = locateRhs(code, label);
-      if (!rhs) throw new Error('assignment anchor not found');
       log?.(`[check] agent-gate ${label}: matchable (RHS "${rhs.source}")`);
     }
     catch (e) {

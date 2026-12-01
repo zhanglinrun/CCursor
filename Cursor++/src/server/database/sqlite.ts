@@ -51,6 +51,8 @@ function getCursorAppCandidates(): string[] {
       candidates.push(
         '/Applications/Cursor.app/Contents/Resources/app',
         join(home, 'Applications/Cursor.app/Contents/Resources/app'),
+        '/Applications/Grok Build.app/Contents/Resources/app',
+        join(home, 'Applications/Grok Build.app/Contents/Resources/app'),
       )
       break
     case 'linux':
@@ -60,6 +62,11 @@ function getCursorAppCandidates(): string[] {
         '/usr/share/cursor/resources/app',
         '/usr/lib/cursor/resources/app',
         join(home, '.local/share/cursor/resources/app'),
+        '/opt/Grok Build/resources/app',
+        '/opt/grok-build/resources/app',
+        '/usr/share/grok-build/resources/app',
+        '/usr/lib/grok-build/resources/app',
+        join(home, '.local/share/grok-build/resources/app'),
       )
       break
     case 'win32': {
@@ -72,6 +79,12 @@ function getCursorAppCandidates(): string[] {
         join(programFiles, 'Cursor', 'resources', 'app'),
         join(programFilesX86, 'Cursor', 'resources', 'app'),
         join(home, 'scoop', 'apps', 'cursor', 'current', 'resources', 'app'),
+        join(localAppData, 'Programs', 'Grok Build', 'resources', 'app'),
+        join(localAppData, 'Programs', 'grok-build', 'resources', 'app'),
+        join(localAppData, 'Programs', 'GrokBuild', 'resources', 'app'),
+        join(programFiles, 'Grok Build', 'resources', 'app'),
+        join(programFilesX86, 'Grok Build', 'resources', 'app'),
+        join(home, 'scoop', 'apps', 'grok-build', 'current', 'resources', 'app'),
       )
       break
     }

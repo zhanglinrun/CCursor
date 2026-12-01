@@ -203,6 +203,23 @@ test('upgrades only the delimited rev3 payload and rejects malformed prefixes', 
   }
 });
 
+test('rejects a current renderer hook when the service topology assignment is unrecognized', (t) => {
+  const { root, writeApp, run } = fixture(t);
+  const source = rendererSource.replace('this._agentHostEnabled=a||b', 'this._agentHostEnabled=a||b,log("[CursorAgentHostEnablementService]")');
+  const patched = prepareWorkbenchPatch(source, 'desktop', { hasGlass: true }, undefined, { routingOnly: true });
+  assert.equal(isInjectCurrent(patched), true);
+  const renamed = patched.replace('this._agentHostEnabled=', 'this._newTopologyFlag=');
+  assert.equal(isInjectCurrent(renamed), false);
+  writeApp(desktop, renamed);
+  const before = snapshot(root);
+  for (const args of [['check', '--routing-only'], ['inject']]) {
+    const result = run(...args);
+    assert.equal(result.status, 1, result.output);
+    assert.match(result.output, /\[CursorAgentHostEnablementService\] found without a recognized topology assignment/);
+    assert.deepEqual(snapshot(root), before);
+  }
+});
+
 test('inject upgrades rev3 and rev4 to rev5 in place and keeps the original uninstall backups', (t) => {
   const { root, readApp, writeApp, run } = fixture(t);
   const pristine = snapshot(root);

@@ -34,6 +34,8 @@ function getCandidateRoots() {
       return [
         '/Applications/Cursor.app/Contents/Resources/app',
         join(home, 'Applications/Cursor.app/Contents/Resources/app'),
+        '/Applications/Grok Build.app/Contents/Resources/app',
+        join(home, 'Applications/Grok Build.app/Contents/Resources/app'),
       ];
 
     case 'linux':
@@ -43,6 +45,11 @@ function getCandidateRoots() {
         '/usr/share/cursor/resources/app',
         '/usr/lib/cursor/resources/app',
         join(home, '.local/share/cursor/resources/app'),
+        '/opt/Grok Build/resources/app',
+        '/opt/grok-build/resources/app',
+        '/usr/share/grok-build/resources/app',
+        '/usr/lib/grok-build/resources/app',
+        join(home, '.local/share/grok-build/resources/app'),
       ];
 
     case 'win32': {
@@ -59,6 +66,12 @@ function getCandidateRoots() {
         join(programFilesX86, 'Cursor', 'resources', 'app'),
         // Scoop
         join(home, 'scoop', 'apps', 'cursor', 'current', 'resources', 'app'),
+        join(localAppData, 'Programs', 'Grok Build', 'resources', 'app'),
+        join(localAppData, 'Programs', 'grok-build', 'resources', 'app'),
+        join(localAppData, 'Programs', 'GrokBuild', 'resources', 'app'),
+        join(programFiles, 'Grok Build', 'resources', 'app'),
+        join(programFilesX86, 'Grok Build', 'resources', 'app'),
+        join(home, 'scoop', 'apps', 'grok-build', 'current', 'resources', 'app'),
       ];
     }
 
@@ -152,12 +165,12 @@ export function findCursorPathsDetailed() {
 
   if (foundProductJsonWithoutWorkbench) {
     diagnostic.hint
-      = `Found Cursor install dir but workbench.desktop.main.js is missing:\n    ${foundProductJsonWithoutWorkbench}\n`
-      + 'Cursor version may be too old or the layout has changed.';
+      = `Found Cursor / Grok Build install dir but workbench.desktop.main.js is missing:\n    ${foundProductJsonWithoutWorkbench}\n`
+      + 'The installed version may be too old or the layout has changed.';
   }
   else {
     diagnostic.hint
-      = 'Cursor not found in any default location.\n'
+      = 'Cursor / Grok Build not found in any default location.\n'
       + 'If installed in a custom path, set CCURSOR_CURSOR_ROOT to point at the resources/app directory and retry.';
   }
 

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { access, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 import * as vscode from 'vscode'
@@ -7,6 +8,7 @@ const JOB_FILE = 'routing-reinject.json'
 const RESTART_ACTION = '重新注入并重启'
 const STALE_AFTER_MS = 5 * 60_000
 const WAIT_HINT_MS = 15_000
+const APP_EXECUTABLE = /^(?:cursor|grok(?:[\s-]?build)?)(?:\.exe)?$/i
 
 type RoutingJob
   = | { status: 'pending', startedAt: number } | { status: 'success' | 'error', message: string }
@@ -28,6 +30,14 @@ async function readJob(path: string): Promise<RoutingJob | undefined> {
       return undefined
     throw error
   }
+}
+
+function resolveAppExecutable(appRoot: string): string {
+  if (process.platform !== 'darwin')
+    return process.execPath
+  const macOS = resolve(appRoot, '..', '..', 'MacOS')
+  const candidates = ['Cursor', 'Grok Build', 'GrokBuild'].map(name => join(macOS, name))
+  return candidates.find(path => existsSync(path)) ?? candidates[0]!
 }
 
 export function registerRoutingRestart(context: vscode.ExtensionContext, onSuccess?: () => void): void {
@@ -105,12 +115,10 @@ export function registerRoutingRestart(context: vscode.ExtensionContext, onSucce
         return
       }
       const appRoot = vscode.env.appRoot
-      const executable = process.platform === 'darwin'
-        ? resolve(appRoot, '..', '..', 'MacOS', 'Cursor')
-        : process.execPath
+      const executable = resolveAppExecutable(appRoot)
       const runner = join(context.extensionPath, 'dist', 'restart-inject.cjs')
-      if (!isAbsolute(appRoot) || !/^cursor(?:\.exe)?$/i.test(basename(executable)))
-        throw new Error('无法找到本机 Cursor 安装路径。')
+      if (!isAbsolute(appRoot) || !APP_EXECUTABLE.test(basename(executable)))
+        throw new Error('无法找到本机 Cursor / Grok Build 安装路径。')
       await Promise.all([access(runner), access(executable)])
       const choice = await vscode.window.showWarningMessage(
         '重新注入 Cursor++ 路由补丁？',

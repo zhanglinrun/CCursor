@@ -69,7 +69,7 @@ const BACKUP_KEEP = 3
 
 /** 扩展标识与用户级扩展目录 —— Cursor 原生「从 VSIX 安装」把扩展放在这里 */
 const EXTENSION_ID = 'cometix-space.cursor2plus'
-const USER_EXTENSIONS_DIR = join(homedir(), '.cursor', 'extensions')
+const USER_EXTENSIONS_DIRS = ['.cursor', '.grok-build'].map(name => join(homedir(), name, 'extensions'))
 
 /** 本地构建的 VSIX 必须带齐这些文件，缺任何一个都会让对应平台装不上 */
 const REQUIRED_ARTIFACTS = [
@@ -224,21 +224,10 @@ function runTool(toolName, args, options = {}) {
  * 标准安装（Cursor 原生「从 VSIX 安装」）的扩展目录。
  *
  * 旧形态把扩展塞进 Cursor 程序目录（resources/app/extensions/cursor2plus），
- * 升级 Cursor 就被带走；新形态落在 ~/.cursor/extensions 的独立目录里。
+ * 升级 Cursor 就被带走；新形态落在 ~/.cursor 或 ~/.grok-build 的 extensions 目录里。
  * 同名多份时取版本号最大的那份，与实际被加载的那份一致。
  */
-function resolveUserExtensionDir() {
-  if (!existsSync(USER_EXTENSIONS_DIR))
-    return null
-
-  const candidates = readdirSync(USER_EXTENSIONS_DIR, { withFileTypes: true })
-    .filter(entry => entry.isDirectory() && entry.name.startsWith(EXTENSION_ID))
-    .map(entry => join(USER_EXTENSIONS_DIR, entry.name))
-    .filter(dir => existsSync(join(dir, 'package.json')))
-
-  if (candidates.length === 0)
-    return null
-
+function resolveUserExtensionDir(version) {
   const partsOf = (dir) => {
     try {
       return readPackageVersion(dir).split('.').map(Number)
@@ -248,7 +237,7 @@ function resolveUserExtensionDir() {
     }
   }
 
-  return candidates.sort((left, right) => {
+  const newestFirst = (left, right) => {
     const a = partsOf(left)
     const b = partsOf(right)
     for (let i = 0; i < 3; i++) {
@@ -256,7 +245,19 @@ function resolveUserExtensionDir() {
         return b[i] - a[i]
     }
     return 0
-  })[0]
+  }
+
+  const roots = USER_EXTENSIONS_DIRS.filter(dir => existsSync(dir))
+  for (const root of roots) {
+    const candidates = readdirSync(root, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && (entry.name === EXTENSION_ID || entry.name.startsWith(`${EXTENSION_ID}-`)))
+      .map(entry => join(root, entry.name))
+      .filter(dir => existsSync(join(dir, 'package.json')))
+    if (candidates.length > 0)
+      return candidates.sort(newestFirst)[0]
+  }
+
+  return version ? join(roots[0] ?? USER_EXTENSIONS_DIRS[0], `${EXTENSION_ID}-${version}`) : null
 }
 
 /**
@@ -605,12 +606,7 @@ function installLocal(vsixPath, version) {
   // 「从 VSIX 安装」的用户级安装。跟着当前形态走 —— 否则会把刚迁走的扩展
   // 又塞回程序目录，等于回退安装方式。
   const bundledDir = paths.cursor2plusDir
-  const standardDir = resolveUserExtensionDir()
-  const targetDir = existsSync(join(bundledDir, 'package.json')) ? bundledDir : standardDir
-  if (!targetDir) {
-    fail('找不到本机的 Cursor++ 扩展目录。\n'
-      + '  请先用 Cursor 的「从 VSIX 安装」装一次，再重跑本命令。')
-  }
+  const targetDir = existsSync(join(bundledDir, 'package.json')) ? bundledDir : resolveUserExtensionDir(version)
   info(`目标：${targetDir}（${targetDir === bundledDir ? '捆绑安装' : '用户级 VSIX 安装'}）`)
 
   // 覆盖的文件在扩展重启前不会生效（JS 已 require 进内存），所以只提示不阻断。
@@ -736,8 +732,11 @@ function installLocal(vsixPath, version) {
  */
 function isCursorRunning(appRoot) {
   if (process.platform === 'win32') {
-    const listing = run('tasklist', ['/FI', 'IMAGENAME eq Cursor.exe'], { capture: true, optional: true })
-    return Boolean(listing && listing.includes('Cursor.exe'))
+    const names = ['Cursor.exe', 'Grok Build.exe', 'GrokBuild.exe']
+    return names.some((image) => {
+      const listing = run('tasklist', ['/FI', `IMAGENAME eq ${image}`], { capture: true, optional: true })
+      return Boolean(listing && listing.includes(image))
+    })
   }
 
   const listing = run('ps', ['-Ao', 'comm='], { capture: true, optional: true })
@@ -745,8 +744,8 @@ function isCursorRunning(appRoot) {
     return false
 
   // macOS 上 appRoot 形如 <bundle>/Contents/Resources/app，主可执行文件是
-  // <bundle>/Contents/MacOS/Cursor —— 按精确路径匹配，避免把 Helper / 崩溃上报
-  // 之类的子进程也算进来。
+  // <bundle>/Contents/MacOS/{Cursor,Grok Build,GrokBuild} —— 按精确路径匹配，
+  // 避免把 Helper / 崩溃上报之类的子进程也算进来。
   const expectedExecutable = deriveMacExecutablePath(appRoot)
   return listing.split('\n').some((line) => {
     const path = line.trim()
@@ -754,10 +753,9 @@ function isCursorRunning(appRoot) {
       return false
     if (expectedExecutable && path === expectedExecutable)
       return true
-    // Linux 发行方式多样（/opt/cursor、/usr/share/cursor、AppImage…），
-    // 退化为"可执行文件名恰好是 cursor / Cursor"
+    // Linux 发行方式多样（/opt/cursor、/usr/share/cursor、/opt/grok-build、AppImage…）
     const name = basename(path)
-    return process.platform === 'linux' && (name === 'cursor' || name === 'Cursor')
+    return process.platform === 'linux' && /^(?:cursor|grok(?:[\s-]?build)?)$/i.test(name)
   })
 }
 
@@ -768,7 +766,8 @@ function deriveMacExecutablePath(appRoot) {
   const bundleRoot = appRoot.replace(/\/Contents\/Resources\/app\/?$/, '')
   if (bundleRoot === appRoot)
     return null
-  return join(bundleRoot, 'Contents', 'MacOS', 'Cursor')
+  const candidates = ['Cursor', 'Grok Build', 'GrokBuild'].map(name => join(bundleRoot, 'Contents', 'MacOS', name))
+  return candidates.find(candidate => existsSync(candidate)) ?? candidates[0]
 }
 
 // ── 发布 ──

@@ -6,6 +6,7 @@ import type { ParsedRunRequest } from './protocol'
 import type { AgentSession } from './session'
 import type { TaskLaunchContext } from './toolRuntime'
 import type { ToolCallInfo } from './tools'
+import { ConnectError } from '@connectrpc/connect'
 import { normalizeUsage } from '../../../shared/usageTypes'
 import { clearDraftCheckpoint, persistConversationCheckpoint } from '../../database/checkpoints'
 import { SimulatedMsgReason } from '../../gen/agent_v1_pb'
@@ -76,9 +77,9 @@ function extractCompletedToolCall(frame: AgentServerMessage) {
   if (frame.message.case !== 'interactionUpdate')
     return undefined
   const msg = frame.message.value.message
-  if (msg.case !== 'toolCallCompleted')
+  if (msg.case !== 'toolCallCompleted' || !msg.value.toolCall)
     return undefined
-  return msg.value.toolCall
+  return { ...msg.value.toolCall, toolCallId: msg.value.callId }
 }
 
 const editExtractors = new Map<string, EditDeltaExtractor>()
@@ -1121,7 +1122,7 @@ export async function* handleConversationRun(
       // 后从干净状态重发最后一条 human bubble。
       logger.error({ error: (e as Error).message, stack: (e as Error).stack }, '[AGENT] tool call processing error')
       clearDraftCheckpoint(parsed.conversationId).catch(() => {})
-      throw makeToolError(e)
+      throw e instanceof ConnectError ? e : makeToolError(e)
     }
 
     logger.info({ round: round + 1, messages: messages.length, flushedToolResults }, '[AGENT] continuing LLM with tool results')

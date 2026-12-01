@@ -1,11 +1,13 @@
 import type { AgentServerMessage } from '../gen/agent_v1_pb'
 import type { LLMMessage, LLMToolResultBlock } from '../handlers/llm/types'
-import { toJsonString } from '@bufbuild/protobuf'
+import { fromBinary, toBinary, toJsonString } from '@bufbuild/protobuf'
+import { Code, ConnectError } from '@connectrpc/connect'
 import { expect, it } from 'vitest'
 import { AgentServerMessageSchema } from '../gen/agent_v1_pb'
+import { ErrorDetails_Error, ErrorDetailsSchema } from '../gen/aiserver_v1_shared_pb'
 import { finalizeExecTool } from '../handlers/agent/execRuntime'
 import { finalizeInteractionTool } from '../handlers/agent/interactionRuntime'
-import { createEphemeralSession, pushSessionMessage } from '../handlers/agent/session'
+import { createEphemeralSession, markSessionInputClosed, pushSessionMessage } from '../handlers/agent/session'
 import { finalizeToolCall } from '../handlers/agent/toolLifecycle'
 import { runToolCall } from '../handlers/agent/toolRuntime'
 import { AgentRunAbortedError } from '../handlers/agent/wait'
@@ -134,6 +136,92 @@ it('finalizeExecTool aborts current run when client sends execClientControlMessa
     expect((error as Error).message).toMatch(/signal is aborted without reason/)
   }
   expect(roundContext.pendingToolResults.length).toBe(0)
+})
+
+const shellExecId = 23
+const unknownShellOutcome = 'The Shell stream closed without an exit status or another terminal result. The command may already have executed. Check its output and effects before running it again.'
+
+function shellExecution() {
+  const session = createEphemeralSession('shell-outcome')
+  const roundContext = createTestRoundContext(anthropicStateStrategy)
+  const input = { command: 'synthetic command' }
+  const iterator = finalizeExecTool({
+    session,
+    toolName: 'Shell',
+    callId: 'call-shell',
+    cursorToolType: 'shellToolCall',
+    execMessageId: shellExecId,
+    modelCallId: 'model-shell',
+    startedArgs: input,
+    input,
+    roundContext,
+    messages: [],
+  })
+  return { session, roundContext, iterator }
+}
+
+async function completedShellResult(iterator: ReturnType<typeof finalizeExecTool>) {
+  for await (const frame of iterator) {
+    const { message } = fromBinary(AgentServerMessageSchema, toBinary(AgentServerMessageSchema, frame))
+    if (message.case !== 'interactionUpdate' || message.value.message.case !== 'toolCallCompleted')
+      continue
+    const tool = message.value.message.value.toolCall?.tool
+    if (tool?.case === 'shellToolCall')
+      return tool.value.result?.result
+  }
+  throw new Error('Expected a Shell completion frame')
+}
+
+it.each([
+  { event: { exit: { code: 0 } }, result: { case: 'success', value: { exitCode: 0 } }, text: 'exit_code: 0', isError: false },
+  { event: { exit: {} }, result: { case: 'success', value: { exitCode: 0 } }, text: 'exit_code: 0', isError: false },
+  { event: { exit: { code: 143, signal: 'SIGTERM' } }, result: { case: 'failure', value: { exitCode: 143, signal: 'SIGTERM' } }, text: 'signal: SIGTERM', isError: true },
+  { event: { backgrounded: { shellId: 5 } }, result: { case: 'success', value: { shellId: 5, exitCode: 0 } }, text: 'moved to background', isError: false },
+  { event: { rejected: { reason: 'User rejected' } }, result: { case: 'rejected', value: { reason: 'User rejected' } }, text: 'Shell rejected: User rejected', isError: true },
+  { event: { permissionDenied: { error: 'Permission denied' } }, result: { case: 'permissionDenied', value: { error: 'Permission denied' } }, text: 'Shell permission denied: Permission denied', isError: true },
+])('finishes a Shell stream with $event as $result.case', async ({ event, result, text, isError }) => {
+  const { session, roundContext, iterator } = shellExecution()
+  pushSessionMessage(session, { execClientMessage: { id: shellExecId, shellStream: event } })
+  await expect(completedShellResult(iterator)).resolves.toMatchObject(result)
+  expect(roundContext.pendingToolResults).toEqual([expect.objectContaining({
+    content: expect.stringContaining(text),
+  })])
+  expect(!!roundContext.pendingToolResults[0].isError).toBe(isError)
+})
+
+it('records failure and retains stderr when a Shell stream closes early on an open session', async () => {
+  const { session, roundContext, iterator } = shellExecution()
+  pushSessionMessage(session, { execClientMessage: { id: shellExecId, shellStream: { stderr: { data: 'partial stderr' } } } })
+  pushSessionMessage(session, { execClientControlMessage: { streamClose: { id: shellExecId } } })
+
+  await expect(completedShellResult(iterator)).resolves.toMatchObject({
+    case: 'failure',
+    value: { exitCode: -1, stderr: `partial stderr\n${unknownShellOutcome}` },
+  })
+  expect(roundContext.pendingToolResults).toEqual([expect.objectContaining({
+    isError: true,
+    content: expect.stringContaining(unknownShellOutcome),
+  })])
+})
+
+it('throws a non-retryable error before recording a result on a closed session', async () => {
+  const { session, roundContext, iterator } = shellExecution()
+  markSessionInputClosed(session)
+
+  const error: unknown = await iterator.next().catch((error: unknown) => error)
+  if (!(error instanceof ConnectError))
+    throw new Error('Expected a ConnectError', { cause: error })
+  expect(error.code).toBe(Code.FailedPrecondition)
+  expect(error.findDetails(ErrorDetailsSchema)[0]).toMatchObject({
+    error: ErrorDetails_Error.CUSTOM,
+    details: {
+      title: 'Shell execution outcome unknown',
+      detail: unknownShellOutcome,
+      isRetryable: false,
+      additionalInfo: { toolName: 'Shell', callId: 'call-shell', execMessageId: String(shellExecId) },
+    },
+  })
+  expect(roundContext.pendingToolResults).toHaveLength(0)
 })
 
 it('runToolCall dispatches local webFetch fallback without session', async () => {
