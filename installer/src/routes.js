@@ -7,7 +7,7 @@
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { homedir } from 'os';
-import { CCURSOR_DIR_NAME, ROUTES_FILE_NAME, DEFAULT_ROUTES } from './defaults.js';
+import { BASE_REDIRECT, CCURSOR_DIR_NAME, ROUTES_FILE_NAME, DEFAULT_ROUTES, NATIVE_LOCAL_LOOP_REDIRECT } from './defaults.js';
 
 export const CCURSOR_DIR = join(homedir(), CCURSOR_DIR_NAME);
 export const ROUTES_PATH = join(CCURSOR_DIR, ROUTES_FILE_NAME);
@@ -30,11 +30,25 @@ function cloneDefaults() {
   return JSON.parse(JSON.stringify(DEFAULT_ROUTES));
 }
 
+export function isByokModeEnabled(mode) {
+  return mode !== 0 && mode !== false && mode !== 'off';
+}
+
 function mergeWithDefaults(loaded) {
   const fallback = cloneDefaults();
   if (!loaded || typeof loaded !== 'object') return fallback;
+  const byokMode = loaded.byokMode ?? fallback.byokMode;
+  const redirect = Array.isArray(loaded.redirect) && loaded.redirect.length > 0
+    ? loaded.redirect.filter(route => route !== 'aiserver.v1.DashboardService/GetEffectiveUserPlugins')
+    : isByokModeEnabled(byokMode) ? fallback.redirect : [...BASE_REDIRECT];
+  if (isByokModeEnabled(byokMode) && redirect.includes('agent.v1.AgentService/RunSSE')) {
+    for (const route of NATIVE_LOCAL_LOOP_REDIRECT) {
+      if (!redirect.includes(route) && !redirect.includes(route.split('/')[0])) redirect.push(route);
+    }
+  }
   return {
     $schemaVersion: loaded.$schemaVersion ?? fallback.$schemaVersion,
+    byokMode,
     server: {
       host: loaded.server?.host ?? fallback.server.host,
       port: loaded.server?.port ?? fallback.server.port,
@@ -43,8 +57,6 @@ function mergeWithDefaults(loaded) {
       host: loaded.collector?.host ?? fallback.collector.host,
       port: loaded.collector?.port ?? fallback.collector.port,
     },
-    redirect: Array.isArray(loaded.redirect) && loaded.redirect.length > 0
-      ? loaded.redirect.filter(route => route !== 'aiserver.v1.DashboardService/GetEffectiveUserPlugins')
-      : fallback.redirect,
+    redirect,
   };
 }

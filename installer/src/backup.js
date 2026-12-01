@@ -55,6 +55,12 @@ export function createBackup(filePath, tag, log, onCreated) {
   return backupPath;
 }
 
+export function findBackup(filePath, tag) {
+  const dir = dirname(filePath);
+  const first = listBackups(dir, basename(filePath), tag)[0];
+  return first && join(dir, first);
+}
+
 export function restoreBackup(filePath, tag, log) {
   const dir = dirname(filePath);
   const base = basename(filePath);

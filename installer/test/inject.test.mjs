@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { buildSync } from 'esbuild';
 import { parse } from 'acorn';
 import { HOOK_PAYLOAD_REV, isInjectCurrent, prepareWorkbenchPatch } from '../src/patch-inject.js';
+import { prepareAgentHostGatePatch } from '../src/patch-agent-host-gate.js';
 
 const desktop = 'out/vs/workbench/workbench.desktop.main.js';
 const glass = 'out/vs/workbench/workbench.glass.main.js';
@@ -123,7 +124,7 @@ test('routing preflight accepts an unknown signature check and inject changes on
     const source = readApp(file);
     assert.match(source, /globalThis\.__byokWrapTransport\(t,s\.typeName\)/);
     assert.match(source, /http:\/\/127\.0\.0\.1:8765/);
-    assert.match(source, /this\._agentHostEnabled=false\/\*BYOK-AGENT-HOST-GATE-OFF\*\//);
+    assert.match(source, /this\._agentHostEnabled=\(\/\*__byokAgentHostTopology\*\//);
     assert.match(source, /if\(!this\._cursorAuthenticationService\.isAuthenticated\(\)\)return/);
     assert.match(source, /builtInOnly=\["vscode\.github-authentication"\],allowed=\["anysphere\.remote-wsl"\]/);
     assert.doesNotMatch(source, /__byokForceRefresh|cometix-space\.cursor2plus/);
@@ -143,6 +144,9 @@ test('routing preflight accepts an unknown signature check and inject changes on
     assert.equal(appliedProduct.checksums[file.slice('out/'.length)], hash(readApp(file)));
   }
   const appAfter = snapshot(root);
+  assert.ok(![...appAfter.keys()].some(path => path.includes('.backup-byok-agent-host-gate-')));
+  assert.match(run('status').output, /Agent Host topology guarded \(local: enabled under BYOK, remote: legacy fallback\)/);
+  assert.match(run('check').output, /Agent Host topology guarded \(local: enabled under BYOK, remote: legacy fallback\)/);
   assert.ok(![...appAfter.keys()].some(path => path.includes('extensionHostProcess.js.backup')));
   const rerun = run('inject');
   assert.equal(rerun.status, 0, rerun.output);
@@ -220,7 +224,7 @@ test('rejects a current renderer hook when the service topology assignment is un
   }
 });
 
-test('inject upgrades rev3 and rev4 to rev5 in place and keeps the original uninstall backups', (t) => {
+test('inject upgrades rev3 and rev4 to rev6 in place and keeps the original uninstall backups', (t) => {
   const { root, readApp, writeApp, run } = fixture(t);
   const pristine = snapshot(root);
   const first = run('inject');
@@ -318,11 +322,12 @@ test('fails loudly when extensionHostProcess enforces hashes but verification ma
   assert.match(status.output, /Built-in extension hash table unreadable \(verification hash map not found\)/);
 });
 
-test('in-place upgrades a pre-patched Cursor 3.31 tree (_topologyEnabled + stale s3 hash)', (t) => {
+test('upgrades a forced-off Cursor 3.32 tree and keeps topology and hash backups restorable', (t) => {
   const { root, readApp, writeApp, run } = fixture(t);
   const sha256 = content => createHash('sha256').update(content).digest('hex');
   const renderer331 = rendererSource.replace('this._agentHostEnabled=a||b', 'this._isGlass=!1,this._topologyEnabled=a&&!b||c,this._logService.info("x")');
   for (const file of [desktop, glass]) writeApp(file, renderer331);
+  writeApp('package.json', '{"version":"3.32.24"}');
   const legacyOrigHash = sha256(readApp(legacy));
   const hostWithS3Map = `function c(i){if(i&&i in s3){const o=s3[i];this._logService.trace(\`ExtensionService#loadModule checking expected hashes for \${i}\`);}}var s3={"anysphere.cursor-always-local":{dist:{"main.js":"${legacyOrigHash}"}}};`;
   writeApp(extensionHost, hostWithS3Map);
@@ -331,19 +336,22 @@ test('in-place upgrades a pre-patched Cursor 3.31 tree (_topologyEnabled + stale
     product.checksums[file.slice('out/'.length)] = hash(readApp(file));
   }
   writeApp('product.json', JSON.stringify(product));
+  const pristine = snapshot(root);
 
-  // First inject simulates a clean 3.31 install
   const first = run('inject');
   assert.equal(first.status, 0, first.output);
-  for (const file of [desktop, glass]) {
-    assert.match(readApp(file), /this\._topologyEnabled=false\/\*BYOK-AGENT-HOST-GATE-OFF\*\//);
-  }
   const patchedLegacyHash = sha256(readApp(legacy));
   assert.ok(readApp(extensionHost).includes(patchedLegacyHash));
 
-  // Simulate an older v0.1.9 injection where _topologyEnabled & s3 were missed while backups exist
+  const suffix = '.backup-byok-agent-host-gate-2026-12-01T02-10-43';
+  writeApp('product.json' + suffix, readApp('product.json'));
   for (const file of [desktop, glass]) {
-    writeApp(file, readApp(file).replace('this._topologyEnabled=false/*BYOK-AGENT-HOST-GATE-OFF*/', 'this._topologyEnabled=a&&!b||c'));
+    const old = withRevision(readApp(file), 5);
+    writeApp(file + suffix, old);
+    const forced = prepareAgentHostGatePatch(old, file).source;
+    assert.match(forced, /this\._topologyEnabled=false\/\*BYOK-AGENT-HOST-GATE-OFF\*\//);
+    assert.equal(isInjectCurrent(forced), false);
+    writeApp(file, forced);
   }
   writeApp(extensionHost, hostWithS3Map);
   const prod2 = JSON.parse(readApp('product.json'));
@@ -351,14 +359,26 @@ test('in-place upgrades a pre-patched Cursor 3.31 tree (_topologyEnabled + stale
     prod2.checksums[file.slice('out/'.length)] = hash(readApp(file));
   }
   writeApp('product.json', JSON.stringify(prod2));
-
-  // Re-inject must upgrade in-place cleanly without rejecting existing backups or rev3 hook
+  const before = snapshot(root);
+  assert.equal(run('check', '--routing-only').status, 0);
+  assert.deepEqual(snapshot(root), before);
   const upgraded = run('inject');
   assert.equal(upgraded.status, 0, upgraded.output);
   for (const file of [desktop, glass]) {
-    assert.match(readApp(file), /this\._topologyEnabled=false\/\*BYOK-AGENT-HOST-GATE-OFF\*\//);
+    const source = readApp(file);
+    assert.ok(isInjectCurrent(source));
+    assert.match(source, /__byokAgentHostTopology\(a&&!b\|\|c\):a&&!b\|\|c/);
+    assert.doesNotMatch(source, /BYOK-AGENT-HOST-GATE-OFF/);
+    parse(source, { ecmaVersion: 'latest', sourceType: 'module' });
   }
   assert.ok(readApp(extensionHost).includes(patchedLegacyHash));
+  assert.deepEqual(
+    [...snapshot(root)].filter(([file]) => file.includes('.backup-byok-')),
+    [...before].filter(([file]) => file.includes('.backup-byok-')),
+  );
+  assert.match(run('inject').output, /Routing patches are current/);
+  assert.equal(run('uninstall').status, 0);
+  assert.deepEqual(snapshot(root), pristine);
 });
 
 test('a failed incremental write restores pre-run files and preserves existing uninstall backups', (t) => {
@@ -369,7 +389,7 @@ test('a failed incremental write restores pre-run files and preserves existing u
 
   writeApp(extensionHost, `const map={'cursor-always-local':{dist:{'main.js':'${originalHash}'}}};`);
   for (const file of [desktop, glass]) {
-    writeApp(file, readApp(file).replace('false/*BYOK-AGENT-HOST-GATE-OFF*/', 'a||b'));
+    writeApp(file, prepareAgentHostGatePatch(readApp(file), file).source);
   }
   const product = JSON.parse(readApp('product.json'));
   for (const file of [desktop, glass, extensionHost]) {

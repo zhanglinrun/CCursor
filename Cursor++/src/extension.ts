@@ -14,7 +14,7 @@ import { ensureRoutesFile, getByokMode, loadRoutes, onRoutesChange, requestByokM
 import { setCursorAppRoot } from './server/database/sqlite'
 import { isLikelyWindowsMsvcMissing, preflightSupermarkdown, setSupermarkdownNativeErrorNotifier } from './server/handlers/agent/supermarkdown'
 import { resetProviderInstanceCache } from './server/handlers/llm/providerRuntime'
-import { initLogger } from './server/logger'
+import { initLogger, setFileLoggingActive, setOwnerLogLevel } from './server/logger'
 import { getRoutesFilePath } from './server/routes'
 import { PanelProvider } from './ui/panel-provider'
 import { getState, onStateChange, probeByokServer, refreshState, requestByokServerTakeover, setFileLogState, setI18nHookPresent, setRoutingPatchStatus, ZH_LANGUAGE_PACK_ID } from './ui/state'
@@ -30,6 +30,25 @@ let myWindowId: number | null = null
 type SseLogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error'
 interface SseLogEntry { level: SseLogLevel, msg: string }
 
+function mapVscodeLogLevel(level: vscode.LogLevel): SseLogLevel {
+  switch (level) {
+    case vscode.LogLevel.Trace:
+      return 'trace'
+    case vscode.LogLevel.Debug:
+      return 'debug'
+    case vscode.LogLevel.Warning:
+      return 'warn'
+    case vscode.LogLevel.Error:
+      return 'error'
+    default:
+      return 'info'
+  }
+}
+
+function currentChannelLogLevel(): SseLogLevel {
+  return outputChannel ? mapVscodeLogLevel(outputChannel.logLevel) : 'info'
+}
+
 // ── File Logger ──────────────────────────────────────────────────
 //
 // Per-window 日志文件: 每个 Cursor 窗口实例写自己独立的文件,
@@ -44,6 +63,28 @@ const GLOBAL_STATE_FILE_LOG_KEY = 'cursor2plus.fileLogEnabled'
 let fileLogEnabled = false
 let logFilePath = ''
 let logFileStream: NodeJS.WritableStream | null = null
+
+function syncServerLogLevel(): void {
+  const level = currentChannelLogLevel()
+  setOwnerLogLevel(level)
+  setFileLoggingActive(fileLogEnabled)
+  if (myWindowId === null)
+    return
+  const { port } = getServerConfig()
+  const payload = JSON.stringify({ windowId: myWindowId, level, fileLogEnabled })
+  const req = http.request({
+    hostname: '127.0.0.1',
+    port,
+    path: '/byok/log-level',
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(payload),
+    },
+  })
+  req.on('error', () => { /* server not ready or restarting */ })
+  req.end(payload)
+}
 
 function initLogFilePath(context: vscode.ExtensionContext): void {
   const wid = myWindowId ?? 0
@@ -161,6 +202,7 @@ async function toggleFileLog(context: vscode.ExtensionContext): Promise<void> {
   }
 
   setFileLogState(fileLogEnabled, logFilePath)
+  syncServerLogLevel()
 }
 
 /** 在 VS Code 里打开当前实例的日志文件 */
@@ -192,7 +234,8 @@ let legacyOwnerWarningShown = false
 function connectLogStream(port: number, windowId: number) {
   disconnectLogStream()
 
-  const req = http.get(`http://127.0.0.1:${port}/byok/log-stream?windowId=${windowId}`, (res) => {
+  const level = currentChannelLogLevel()
+  const req = http.get(`http://127.0.0.1:${port}/byok/log-stream?windowId=${windowId}&level=${level}`, (res) => {
     let buf = ''
     res.on('data', (chunk: Buffer) => {
       buf += chunk.toString()
@@ -656,6 +699,8 @@ async function doStartServer() {
 export async function activate(context: vscode.ExtensionContext) {
   setCursorAppRoot(vscode.env.appRoot)
   outputChannel = vscode.window.createOutputChannel('Cursor++', { log: true })
+  setOwnerLogLevel(currentChannelLogLevel())
+  context.subscriptions.push(outputChannel.onDidChangeLogLevel(() => syncServerLogLevel()))
   initLogger((level, msg) => writeToChannel({ level, msg }))
   setupSupermarkdownNativeTip()
   preflightSupermarkdown()
@@ -796,10 +841,12 @@ export async function activate(context: vscode.ExtensionContext) {
   // 初始化 file log 路径 (依赖 myWindowId 和 vscode.workspace.name)
   initLogFilePath(context)
   setFileLogState(fileLogEnabled, logFilePath)
+  setFileLoggingActive(fileLogEnabled)
   if (myWindowId !== null) {
     const cfg = getServerConfig()
     log('info', `[SRV] windowId=${myWindowId}, connecting to :${cfg.port}`)
     connectLogStream(cfg.port, myWindowId)
+    syncServerLogLevel()
   }
   else {
     log('warn', '[SRV] could not parse windowId from VSCODE_PROCESS_TITLE')

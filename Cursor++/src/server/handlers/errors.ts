@@ -131,7 +131,8 @@ export function makeProviderError(cause: unknown, extra?: Record<string, string>
   const prefix = htmlStart < 0 ? message : message.slice(0, htmlStart).trim().slice(0, 300)
   const gatewayChallenge = htmlStart >= 0
     && /vercel security checkpoint|cf-chl-|challenge-platform/i.test(message.slice(htmlStart))
-  const retryable = gatewayChallenge || inferRetryable(prefix)
+  const status = extractHttpStatus(cause)
+  const retryable = gatewayChallenge || inferRetryable(prefix, status)
   const errorCode = retryable
     ? ErrorDetails_Error.PROVIDER_ERROR
     : ErrorDetails_Error.CUSTOM
@@ -163,7 +164,10 @@ export function makeProviderError(cause: unknown, extra?: Record<string, string>
  *
  * 未匹配的错误保守默认可 retry (图 30 stream 断 / 图 32 JSON 解析 / 429 / 5xx)。
  */
-function inferRetryable(rawMessage: string): boolean {
+function inferRetryable(rawMessage: string, status?: number): boolean {
+  if (status === 400 || status === 401 || status === 403 || status === 404 || status === 422)
+    return false
+
   const msg = rawMessage.toLowerCase()
 
   // 鉴权类 — retry 无效
@@ -174,11 +178,15 @@ function inferRetryable(rawMessage: string): boolean {
   if (msg.includes('could not resolve authentication'))
     return false
 
-  // 路由 / endpoint 错 — retry 无效
-  if (/\b404\b/.test(msg) || msg.includes('page not found') || msg.includes('not found'))
+  // 路由 / endpoint / 模型不可用 — retry 无效
+  if (/\b404\b/.test(msg) || msg.includes('page not found') || msg.includes('not found') || msg.includes('not_found'))
+    return false
+  if (msg.includes('not supported') || msg.includes('unsupported_model') || msg.includes('unsupported model') || msg.includes('invalid_model'))
     return false
 
-  // upstream 400 请求体校验错 — retry 无效 (我们自己 codec / builder bug)
+  // upstream 400 / 422 请求体校验错 — retry 无效 (配置 / codec / model 能力不匹配)
+  if (/^\s*400\b/.test(msg) || /\bhttp\s+400\b/.test(msg) || /\b422\b/.test(msg) || msg.includes('bad_request'))
+    return false
   if (msg.includes('invalid_request_error'))
     return false
   if (msg.includes('tool_use ids were found without tool_result'))
@@ -236,6 +244,12 @@ function extractErrorMessage(e: unknown): string {
   catch {
     return 'Unknown error'
   }
+}
+
+function extractHttpStatus(e: unknown): number | undefined {
+  if (e && typeof e === 'object' && 'status' in e && typeof (e as { status?: unknown }).status === 'number')
+    return (e as { status: number }).status
+  return undefined
 }
 
 function getErrorClass(e: unknown): string {

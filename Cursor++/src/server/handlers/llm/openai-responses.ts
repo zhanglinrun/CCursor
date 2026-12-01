@@ -44,7 +44,8 @@ export class OpenAIResponsesProvider implements LLMProvider {
 
   async* stream(request: LLMStreamRequest): AsyncIterable<LLMStreamEvent> {
     const diagnostics = createTransformDiagnostics('openai-responses', request.messages.length)
-    const transformed = transformMessages(request.messages, 'openai-responses', diagnostics, request.model)
+    const advertisedToolNames = request.tools?.length ? new Set(request.tools.map(t => t.name)) : undefined
+    const transformed = transformMessages(request.messages, 'openai-responses', diagnostics, request.model, advertisedToolNames)
     if (hasTransformMutations(diagnostics)) {
       logger.debug({
         provider: 'openai-responses',

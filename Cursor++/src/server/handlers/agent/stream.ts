@@ -65,7 +65,7 @@ import {
   WebFetchToolCallSchema,
   WebSearchToolCallSchema,
 } from '../../gen/agent_v1_pb'
-import { logger, streamLogger } from '../../logger'
+import { isDebugLoggingEnabled, logger, streamLogger } from '../../logger'
 import { cachedBlobPayloadBytes } from './blob'
 import { AGENT_HEARTBEAT_INTERVAL_MS, IDLE_HINT_AFTER_MS } from './constants'
 import { mapPartialToolName } from './tools'
@@ -671,6 +671,7 @@ export async function* translateStream(
   resolveToolModelCallId?: (event: LLMStreamEvent, defaultModelCallId: string) => string | undefined,
 ): AsyncIterable<AgentServerMessage> {
   const startTime = Date.now()
+  let firstEventTime: number | null = null
   let thinkingStartTime = startTime
   let isThinking = false
   let tokenCount = 0
@@ -713,16 +714,20 @@ export async function* translateStream(
     }
 
     const event = nextResult.value
+    if (firstEventTime === null)
+      firstEventTime = Date.now()
     eventCount++
 
     // LLM 事件逐帧详情, 用 debug 级别 (用户可在 Output 面板切 Debug 看细节)
-    streamLogger.debug({
-      type: event.type,
-      n: eventCount,
-      ...('text' in event ? { text: (event as { text: string }).text } : {}),
-      ...('name' in event ? { name: (event as { name: string }).name } : {}),
-      ...('id' in event ? { id: (event as { id: string }).id } : {}),
-    }, '[LLM] event')
+    if (isDebugLoggingEnabled()) {
+      streamLogger.debug({
+        type: event.type,
+        n: eventCount,
+        ...('text' in event ? { text: (event as { text: string }).text } : {}),
+        ...('name' in event ? { name: (event as { name: string }).name } : {}),
+        ...('id' in event ? { id: (event as { id: string }).id } : {}),
+      }, '[LLM] event')
+    }
 
     const sideFrames = onEvent?.(event)
     if (sideFrames) {
@@ -815,6 +820,7 @@ export async function* translateStream(
 
         // 终端汇总
         const dur = Date.now() - startTime
+        const ttftMs = firstEventTime !== null ? firstEventTime - startTime : dur
         logger.info({
           events: eventCount,
           thinkingChars,
@@ -823,7 +829,8 @@ export async function* translateStream(
           inputTokens: event.usage.inputTokens,
           outputTokens: event.usage.outputTokens,
           durationMs: dur,
-        }, `[LLM] stream done (${thinkingChars}t/${textChars}c in ${dur}ms, stop=${event.stopReason})`)
+          ttftMs,
+        }, `[LLM] stream done (${thinkingChars}t/${textChars}c in ${dur}ms, ttft=${ttftMs}ms, stop=${event.stopReason})`)
         break
       }
     }

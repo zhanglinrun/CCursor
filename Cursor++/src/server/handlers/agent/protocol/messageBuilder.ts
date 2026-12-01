@@ -15,6 +15,8 @@ const DEFAULT_AGENT_TOKEN_LIMIT = 200_000
 const MAX_SKILL_DESCRIPTION_CHARS = 480
 const MIN_SKILL_DESCRIPTION_CHARS = 24
 const MAX_MANUALLY_ATTACHED_SKILL_CHARS = 100_000
+const ATTACHED_FILE_INLINE_MAX_CHARS = 24_000
+const ATTACHED_FILES_TOTAL_INLINE_BUDGET_CHARS = 96_000
 const PROTECTED_SKILL_NAMES = new Set(['canvas', 'env-setup'])
 
 function estimateTokens(text: string): number {
@@ -325,6 +327,65 @@ ${parsed.cloudRule.trim()}
   if (skillsSection)
     parts.push(skillsSection)
 
+  parts.push(...buildManuallyAttachedContextParts(parsed))
+
+  // ── <mcp_instructions> ── (每个 MCP server 的 use instructions)
+  // 合并 requestContext.mcp_instructions 与 mcp_file_system_options.mcpDescriptors.serverUseInstructions,
+  // 按 serverName 去重,前者优先。
+  const mcpInstrMap = new Map<string, string>()
+  for (const ins of parsed.mcpInstructions) {
+    if (ins.serverName && ins.instructions)
+      mcpInstrMap.set(ins.serverName, ins.instructions)
+  }
+  for (const srv of parsed.mcpServers) {
+    if (srv.serverName && srv.serverUseInstructions && !mcpInstrMap.has(srv.serverName))
+      mcpInstrMap.set(srv.serverName, srv.serverUseInstructions)
+  }
+  if (mcpInstrMap.size > 0) {
+    let mcpSection = `<mcp_instructions description="Usage notes provided by the MCP servers connected to this workspace. Follow them when calling the corresponding tools.">\n`
+    for (const [serverName, instructions] of mcpInstrMap) {
+      mcpSection += `<mcp_instruction server="${escapeXml(serverName)}">\n${escapeXml(instructions)}\n</mcp_instruction>\n`
+    }
+    mcpSection += `</mcp_instructions>`
+    parts.push(mcpSection)
+  }
+
+  parts.push(...buildTurnAttachmentParts(parsed))
+
+  return parts.join('\n\n')
+}
+
+/**
+ * 组装仅属于当前轮次的动态上下文（IDE 光标状态、@ 文件/目录/选区、手动 @ Skill、/command 等）。
+ *
+ * 跨轮次同模型续聊时附着到尾部 currentUserMessage，避免原地覆写历史第 1 条 preamble
+ * 导致整段历史对话的 Prompt Cache 失效。
+ */
+export function buildTurnDynamicContext(parsed: ParsedRunRequest): string {
+  const parts: string[] = []
+  const ideSection = buildIdeStateSection(parsed)
+  if (ideSection)
+    parts.push(ideSection)
+  parts.push(...buildManuallyAttachedContextParts(parsed))
+  parts.push(...buildTurnAttachmentParts(parsed))
+  return parts.join('\n\n')
+}
+
+/** 将本轮动态上下文前置到 currentUserMessage 内容（兼容纯文本与含图内容块）。 */
+export function prependTurnDynamicContext(
+  content: string | LLMContentBlock[],
+  dynamicContext: string,
+): string | LLMContentBlock[] {
+  if (!dynamicContext)
+    return content
+  if (typeof content === 'string')
+    return `${dynamicContext}\n\n${content}`
+  return [{ type: 'text', text: dynamicContext }, ...content]
+}
+
+function buildManuallyAttachedContextParts(parsed: ParsedRunRequest): string[] {
+  const parts: string[] = []
+
   // ── 手动 @ Skill：完整 SKILL.md 正文直接内联，不要求再次 Read ──
   if (parsed.selectedSkills.length > 0) {
     const selected = parsed.selectedSkills.filter(skill => skill.content.trim().length > 0)
@@ -374,26 +435,11 @@ ${body}
     parts.push(cmdSection)
   }
 
-  // ── <mcp_instructions> ── (每个 MCP server 的 use instructions)
-  // 合并 requestContext.mcp_instructions 与 mcp_file_system_options.mcpDescriptors.serverUseInstructions,
-  // 按 serverName 去重,前者优先。
-  const mcpInstrMap = new Map<string, string>()
-  for (const ins of parsed.mcpInstructions) {
-    if (ins.serverName && ins.instructions)
-      mcpInstrMap.set(ins.serverName, ins.instructions)
-  }
-  for (const srv of parsed.mcpServers) {
-    if (srv.serverName && srv.serverUseInstructions && !mcpInstrMap.has(srv.serverName))
-      mcpInstrMap.set(srv.serverName, srv.serverUseInstructions)
-  }
-  if (mcpInstrMap.size > 0) {
-    let mcpSection = `<mcp_instructions description="Usage notes provided by the MCP servers connected to this workspace. Follow them when calling the corresponding tools.">\n`
-    for (const [serverName, instructions] of mcpInstrMap) {
-      mcpSection += `<mcp_instruction server="${escapeXml(serverName)}">\n${escapeXml(instructions)}\n</mcp_instruction>\n`
-    }
-    mcpSection += `</mcp_instructions>`
-    parts.push(mcpSection)
-  }
+  return parts
+}
+
+function buildTurnAttachmentParts(parsed: ParsedRunRequest): string[] {
+  const parts: string[] = []
 
   // ── <extra_context> ── (inline data 条目;blob 分支等 Step 4 通过 blob store 取回)
   const extraInlineEntries = parsed.extraContextEntries.filter(e => typeof e.data === 'string' && e.data.length > 0)
@@ -458,17 +504,18 @@ ${body}
     const normalFileEntries = fileEntries.filter(([p]) => !p.includes('agent-transcripts'))
 
     if (normalFileEntries.length > 0) {
-      // 不注入文件全文 — 只告知 LLM 用户引用了哪些文件,由 LLM 按需用 ReadFile 读取。
-      // 官方 server 走 retrieval 索引服务做摘要,BYOK 简化为路径+大小提示。
-      const inlineThreshold = 2000
-      let section = `<attached_files description="Files the user referenced via @File. Read them with the ReadFile tool to see their contents.">\n`
+      // 常规源码文件（<=24K 字符且在 96K 总预算内）直接内联，贴近原生 Cursor 首轮即可读到 @File
+      // 的体验，避免额外白耗一轮 Read 工具往返；超大文件仍降级为路径+行数提示按需 Read。
+      let remainingInlineBudget = ATTACHED_FILES_TOTAL_INLINE_BUDGET_CHARS
+      let section = `<attached_files description="Files the user referenced via @File. Full content is inlined when within budget; use the Read tool for larger omitted files.">\n`
       for (const [path, content] of normalFileEntries) {
-        if (content.length <= inlineThreshold) {
+        if (content.length <= ATTACHED_FILE_INLINE_MAX_CHARS && content.length <= remainingInlineBudget) {
+          remainingInlineBudget -= content.length
           section += `<attached_file path="${escapeXml(path)}">${escapeXml(content)}</attached_file>\n`
         }
         else {
           const lines = content.split('\n').length
-          section += `<attached_file path="${escapeXml(path)}" size="${content.length}" lines="${lines}">Use ReadFile to view this file.</attached_file>\n`
+          section += `<attached_file path="${escapeXml(path)}" size="${content.length}" lines="${lines}">Use the Read tool to view this file.</attached_file>\n`
         }
       }
       section += `</attached_files>`
@@ -550,7 +597,7 @@ ${body}
     parts.push(section)
   }
 
-  return parts.join('\n\n')
+  return parts
 }
 
 /** 组装 <ide_state> XML 块;当 ideState 为空或无文件时返回 null */

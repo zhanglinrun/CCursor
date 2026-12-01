@@ -68,6 +68,51 @@ export interface TaskLaunchContext {
   cursorToolType: string
 }
 
+/**
+ * 纯只读、无交互审批的客户端 exec 工具类型集合。
+ * 这些工具在同轮次连续出现时可安全并发下发给客户端执行，再按原始调用顺序归一化结果。
+ */
+const PARALLEL_READ_ONLY_EXEC_TYPES = new Set([
+  'readToolCall',
+  'grepToolCall',
+  'globToolCall',
+  'readLintsToolCall',
+  'listMcpResourcesToolCall',
+])
+
+export interface ReadOnlyExecLaunchContext {
+  kind: 'exec'
+  tc: ToolCallInfo
+  execMessageId: number
+  modelCallId: string
+  startedArgs: Record<string, unknown>
+  sanitizedInput: Record<string, unknown>
+  cursorToolType: string
+}
+
+export interface ReadOnlyExecPreFailedContext {
+  kind: 'preFailed'
+  tc: ToolCallInfo
+  modelCallId: string
+  startedArgs: Record<string, unknown>
+  sanitizedInput: Record<string, unknown>
+  cursorToolType: string
+  errorMessage: string
+}
+
+export type ReadOnlyExecLaunchEntry = ReadOnlyExecLaunchContext | ReadOnlyExecPreFailedContext
+
+export function isParallelReadOnlyToolCall(
+  tc: ToolCallInfo,
+  availableMcpTools: AvailableMcpTool[],
+  cursorDynamicTools?: AvailableDynamicBuiltinTool[],
+): boolean {
+  const resolved = resolveToolCall(tc.name, tc.input, availableMcpTools, cursorDynamicTools)
+  return !resolved.resolutionError
+    && PARALLEL_READ_ONLY_EXEC_TYPES.has(resolved.cursorToolType)
+    && !!mapToolToExecArgs(resolved.cursorToolType)
+}
+
 export async function* runToolCall(params: {
   toolCall: ToolCallInfo
   availableMcpTools: AvailableMcpTool[]
@@ -897,6 +942,159 @@ export function finalizeTaskResult(
     rawToolResult: { result: { case: 'error', value: { message: 'no result' } } },
     input: ctx.sanitizedInput,
     modelCallId: ctx.modelCallId,
+  })
+  return finalized.frame
+}
+
+// ── 只读 exec 工具并发支持 (Read / Grep / Glob / ReadLints / ListMcpResources) ──
+
+/** 并发批次启动：发送 toolCallStarted + execMessage，不等待结果。 */
+export async function* launchReadOnlyExecTool(params: {
+  toolCall: ToolCallInfo
+  availableMcpTools: AvailableMcpTool[]
+  conversationId: string
+  currentModelId: string
+  round: number
+  allocateExecMessageId: () => number
+  cursorDynamicTools?: AvailableDynamicBuiltinTool[]
+}): AsyncGenerator<AgentServerMessage, ReadOnlyExecLaunchEntry, void> {
+  const tc = params.toolCall
+  const resolvedTool = resolveToolCall(
+    tc.name,
+    tc.input,
+    params.availableMcpTools,
+    params.cursorDynamicTools,
+  )
+  const cursorToolType = resolvedTool.cursorToolType
+  const executionToolName = resolvedTool.effectiveToolName ?? tc.name
+  const execArgsType = mapToolToExecArgs(cursorToolType)
+  const modelCallId = `${params.conversationId}-${params.round}-${tc.callId.slice(-4)}`
+  const sanitizedInput = resolvedTool.sanitizedInput
+
+  let startedArgs: Record<string, unknown>
+  try {
+    startedArgs = buildToolArgs(executionToolName, sanitizedInput, tc.callId, {
+      conversationId: params.conversationId,
+      currentModelId: params.currentModelId,
+    })
+  }
+  catch (e) {
+    const errorMsg = e instanceof Error ? e.message : String(e)
+    logger.warn({ tool: tc.name, callId: tc.callId, error: errorMsg }, '[TOOL] buildStartedArgs failed')
+    const errorArgs = { path: String(sanitizedInput.path ?? sanitizedInput.target_notebook ?? '') }
+    yield toolCallStarted(tc.callId, cursorToolType, errorArgs, modelCallId)
+    return {
+      kind: 'preFailed',
+      tc,
+      modelCallId,
+      startedArgs: errorArgs,
+      sanitizedInput,
+      cursorToolType,
+      errorMessage: errorMsg,
+    }
+  }
+
+  yield toolCallStarted(tc.callId, cursorToolType, startedArgs, modelCallId)
+
+  if (!execArgsType) {
+    return {
+      kind: 'preFailed',
+      tc,
+      modelCallId,
+      startedArgs,
+      sanitizedInput,
+      cursorToolType,
+      errorMessage: `No exec channel for ${cursorToolType}`,
+    }
+  }
+
+  let args: Record<string, unknown>
+  try {
+    args = buildExecArgs(executionToolName, sanitizedInput, tc.callId, {
+      conversationId: params.conversationId,
+      currentModelId: params.currentModelId,
+    })
+  }
+  catch (e) {
+    const errorMsg = e instanceof Error ? e.message : String(e)
+    logger.warn({ tool: tc.name, callId: tc.callId, error: errorMsg }, '[TOOL] buildExecArgs failed')
+    return {
+      kind: 'preFailed',
+      tc,
+      modelCallId,
+      startedArgs,
+      sanitizedInput,
+      cursorToolType,
+      errorMessage: errorMsg,
+    }
+  }
+
+  const execMessageId = params.allocateExecMessageId()
+  yield execMessage(execMessageId, `${tc.callId}-exec`, execArgsType, args)
+
+  return {
+    kind: 'exec',
+    tc,
+    execMessageId,
+    modelCallId,
+    startedArgs,
+    sanitizedInput,
+    cursorToolType,
+  }
+}
+
+/** 并发批次收尾：按原始调用顺序归一化 tool result、提取图片与关联 rules，生成 completedFrame。 */
+export function finalizeReadOnlyExecEntry(params: {
+  entry: ReadOnlyExecLaunchEntry
+  execResult: Record<string, unknown> | null
+  roundContext: Pick<ProviderRoundContext, 'createToolResult' | 'recordToolResult'>
+  messages: LLMMessage[]
+  imageCollector?: LLMContentBlock[]
+  readContext?: ReadContextState
+}): AgentServerMessage {
+  const { entry } = params
+  if (entry.kind === 'preFailed') {
+    const errorResult = { result: { case: 'error', value: { message: entry.errorMessage } } }
+    params.roundContext.recordToolResult(params.messages, params.roundContext.createToolResult({
+      toolCallId: entry.tc.callId,
+      toolName: entry.tc.name,
+      content: `Error: ${entry.errorMessage}`,
+      isError: true,
+    }))
+    return toolCallCompleted(entry.tc.callId, entry.cursorToolType, entry.startedArgs, errorResult, entry.modelCallId)
+  }
+
+  if (params.execResult && 'execClientMessage' in params.execResult) {
+    const ecm = params.execResult.execClientMessage as Record<string, unknown>
+    const finalized = finalizeToolCall({
+      roundContext: params.roundContext,
+      messages: params.messages,
+      cursorToolType: entry.cursorToolType,
+      toolName: entry.tc.name,
+      callId: entry.tc.callId,
+      startedArgs: entry.startedArgs,
+      rawToolResult: buildExecToolResult(entry.cursorToolType, ecm, entry.sanitizedInput),
+      input: entry.sanitizedInput,
+      modelCallId: entry.modelCallId,
+      readContext: params.readContext,
+    })
+    if (finalized.imageBlock && params.imageCollector)
+      params.imageCollector.push(finalized.imageBlock)
+    logger.info({ tool: entry.tc.name }, '[TOOL] exec result received')
+    return finalized.frame
+  }
+
+  logger.warn({ tool: entry.tc.name }, '[TOOL] exec ended without result')
+  const finalized = finalizeToolCall({
+    roundContext: params.roundContext,
+    messages: params.messages,
+    cursorToolType: entry.cursorToolType,
+    toolName: entry.tc.name,
+    callId: entry.tc.callId,
+    startedArgs: entry.startedArgs,
+    rawToolResult: { result: { case: 'error', value: { message: 'no result' } } },
+    input: entry.sanitizedInput,
+    modelCallId: entry.modelCallId,
   })
   return finalized.frame
 }

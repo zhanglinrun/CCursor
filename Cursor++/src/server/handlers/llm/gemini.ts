@@ -57,7 +57,8 @@ export class GeminiProvider implements LLMProvider {
 
   async* stream(request: LLMStreamRequest): AsyncIterable<LLMStreamEvent> {
     const diagnostics = createTransformDiagnostics('gemini', request.messages.length)
-    const transformed = transformMessages(request.messages, 'gemini', diagnostics, request.model)
+    const advertisedToolNames = request.tools?.length ? new Set(request.tools.map(t => t.name)) : undefined
+    const transformed = transformMessages(request.messages, 'gemini', diagnostics, request.model, advertisedToolNames)
     if (hasTransformMutations(diagnostics)) {
       logger.debug({
         provider: 'gemini',
@@ -137,17 +138,23 @@ export class GeminiProvider implements LLMProvider {
           yield { type: 'text_delta', text: part.text }
         }
         else if (part.functionCall) {
+          if (wasThinking) {
+            yield { type: 'thinking_done', signature: lastThoughtSignature }
+            wasThinking = false
+            lastThoughtSignature = undefined
+          }
           sawToolCalls = true
           const id = part.functionCall.id ?? `gemini-${++syntheticToolCallCounter}`
           const name = part.functionCall.name ?? ''
+          const thoughtSignature = part.thoughtSignature
           if (!startedToolCalls.has(id)) {
             startedToolCalls.add(id)
-            yield { type: 'tool_use_start', id, name }
+            yield { type: 'tool_use_start', id, name, ...(thoughtSignature ? { thoughtSignature } : {}) }
           }
           yield { type: 'tool_use_delta', id, input: JSON.stringify(part.functionCall.args ?? {}) }
           if (!part.functionCall.willContinue && !finishedToolCalls.has(id)) {
             finishedToolCalls.add(id)
-            yield { type: 'tool_use_done', id }
+            yield { type: 'tool_use_done', id, ...(thoughtSignature ? { thoughtSignature } : {}) }
           }
         }
       }

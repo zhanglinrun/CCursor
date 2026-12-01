@@ -67,13 +67,16 @@ IMPORTANT: The code you write will be reviewed by humans; optimize for clarity a
 - State assumptions and continue; don't stop for approval unless you're blocked.
 </code_style>`)
 
-  // ── Gemini 专有:并行工具调用 + 上下文理解 + 禁止 revert ──
-  if (promptProfile.provider === 'gemini') {
-    parts.push(`
+  // ── 并行工具调用 (Anthropic 协议族与 Gemini 共用) ──
+  // OpenAI 模板在 <general> 中已有显式并行指令; Anthropic/兼容模型 (Claude/DeepSeek/GLM/Grok)
+  // 缺少该引导时容易退化为每轮只发 1 个只读工具, 导致轮次和耗时成倍膨胀。
+  parts.push(`
 <maximize_parallel_tool_calls>
 If you intend to call multiple tools and there are no dependencies between the tool calls, make all of the independent tool calls in parallel. Prioritize calling tools simultaneously whenever the actions can be done in parallel rather than sequentially. For example, when reading 3 files, run 3 tool calls in parallel to read all 3 files into context at the same time. Maximize use of parallel tool calls where possible to increase speed and efficiency. However, if some tool calls depend on previous calls to inform dependent values like the parameters, do NOT call these tools in parallel and instead call them sequentially. Never use placeholders or guess missing parameters in tool calls.
 </maximize_parallel_tool_calls>`)
 
+  // ── Gemini 专有:上下文理解 + 禁止 revert ──
+  if (promptProfile.provider === 'gemini') {
     parts.push(`
 <maximize_context_understanding>
 Be THOROUGH when gathering information. Make sure you have the FULL picture before replying. Use additional tool calls or clarifying questions as needed.

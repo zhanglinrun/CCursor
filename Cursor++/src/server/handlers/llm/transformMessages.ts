@@ -249,12 +249,13 @@ function toAnthropicToolResultMessage(toolMessages: LLMMessage[], toolUses: Arra
         toolName: toolMessage?.toolName ?? toolUse.name,
         content: stringifyContent(toolMessage?.content ?? 'No result provided (cross-provider handoff)'),
         ...(toolMessage?.isError ? { isError: true } : {}),
+        ...(toolMessage?.toolResult ? { toolResult: toolMessage.toolResult } : {}),
       }
     }),
   }
 }
 
-function normalizeIdsAndThinking(messages: LLMMessage[], targetProvider: ProviderType, targetSourceModel?: string): { messages: LLMMessage[], idNormalizations: number, signedThinkingDowngraded: number } {
+function normalizeIdsAndThinking(messages: LLMMessage[], targetProvider: ProviderType, targetSourceModel?: string, targetModel?: string): { messages: LLMMessage[], idNormalizations: number, signedThinkingDowngraded: number } {
   const normalizeId = getNormalizer(targetProvider)
   const toolCallIdMap = new Map<string, string>()
   let idNormalizations = 0
@@ -285,10 +286,30 @@ function normalizeIdsAndThinking(messages: LLMMessage[], targetProvider: Provide
         const transformedContent: LLMContentBlock[] = []
         for (const block of msg.content) {
           if (block.type === 'tool_use') {
-            transformedContent.push({ ...block, id: getNormalizedId(block.id) })
+            const cursorOpts = block.providerOptions?.cursor as { geminiThoughtSignature?: string, geminiThoughtSignatureModelName?: string } | undefined
+            const stripGeminiSig = cursorOpts?.geminiThoughtSignature !== undefined && (
+              targetProvider !== 'gemini'
+              || (targetModel && cursorOpts.geminiThoughtSignatureModelName && cursorOpts.geminiThoughtSignatureModelName !== targetModel)
+            )
+            if (stripGeminiSig) {
+              const { providerOptions: _dropped, ...rest } = block
+              transformedContent.push({ ...rest, id: getNormalizedId(block.id) })
+            }
+            else {
+              transformedContent.push({ ...block, id: getNormalizedId(block.id) })
+            }
           }
           else if (block.type === 'thinking') {
-            if (targetProvider === 'openai-chat') {
+            const cursorOpts = block.providerOptions?.cursor as { isRedacted?: boolean, redactedData?: string } | undefined
+            if (cursorOpts?.isRedacted) {
+              if (targetProvider !== 'anthropic' || (targetSourceModel && block.sourceModel && block.sourceModel !== targetSourceModel)) {
+                signedThinkingDowngraded++
+              }
+              else {
+                transformedContent.push(block)
+              }
+            }
+            else if (targetProvider === 'openai-chat') {
               // OpenAI Chat 不支持 thinking 块 — 降级为 text
               signedThinkingDowngraded++
               if (block.text)
@@ -402,10 +423,15 @@ function sanitizeUnsupportedHistoricalTools(
   messages: LLMMessage[],
   targetProvider: ProviderType,
   diagnostics?: RepairDiagnostics,
+  advertisedToolNames?: ReadonlySet<string>,
 ): LLMMessage[] {
   const builtinToolNames = listBuiltinLlmTools(targetProvider).map(tool => tool.name)
   const allowedToolNames = new Set(builtinToolNames)
   const allowedHistoricalToolNames = new Set<string>(allowedToolNames)
+  if (advertisedToolNames) {
+    for (const name of advertisedToolNames)
+      allowedHistoricalToolNames.add(name)
+  }
   const canonicalIntents = getProviderToolCatalog(targetProvider).getCanonicalToolIntents()
   for (const builtinName of builtinToolNames) {
     const canonicalIntent = canonicalIntents.find(intent => intent.aliases.includes(builtinName))
@@ -600,15 +626,16 @@ function transformMessagesDetailed(
   messages: LLMMessage[],
   targetProvider: ProviderType,
   targetModel?: string,
+  advertisedToolNames?: ReadonlySet<string>,
 ): { messages: LLMMessage[], diagnostics: TransformDiagnostics } {
   const diagnostics = createTransformDiagnostics(targetProvider, messages.length)
   const targetSourceModel = targetModel ? `${targetProvider}:${targetModel}` : undefined
-  const normalized = normalizeIdsAndThinking(messages, targetProvider, targetSourceModel)
+  const normalized = normalizeIdsAndThinking(messages, targetProvider, targetSourceModel, targetModel)
   diagnostics.idNormalizations = normalized.idNormalizations
   diagnostics.signedThinkingDowngraded = normalized.signedThinkingDowngraded
 
   const repairedCanonical = repairConversationHistoryDetailed(normalized.messages)
-  const sanitizedCanonical = sanitizeUnsupportedHistoricalTools(repairedCanonical.messages, targetProvider, repairedCanonical.diagnostics)
+  const sanitizedCanonical = sanitizeUnsupportedHistoricalTools(repairedCanonical.messages, targetProvider, repairedCanonical.diagnostics, advertisedToolNames)
   Object.assign(diagnostics, repairedCanonical.diagnostics, {
     targetProvider,
     idNormalizations: diagnostics.idNormalizations,
@@ -635,8 +662,9 @@ export function transformMessages(
   targetProvider: ProviderType,
   diagnostics?: TransformDiagnostics,
   targetModel?: string,
+  advertisedToolNames?: ReadonlySet<string>,
 ): LLMMessage[] {
-  const transformed = transformMessagesDetailed(messages, targetProvider, targetModel)
+  const transformed = transformMessagesDetailed(messages, targetProvider, targetModel, advertisedToolNames)
   if (diagnostics)
     Object.assign(diagnostics, transformed.diagnostics)
   return transformed.messages

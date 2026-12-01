@@ -29,6 +29,18 @@ export const BASE_REDIRECT: readonly string[] = [
   'REST:/auth/stripe_profile',
 ]
 
+export const NATIVE_LOCAL_LOOP_REDIRECT: readonly string[] = [
+  // ── Native local-loop 纯模型推理 (Cursor 3.16–3.32+ managed-local) ──
+  'aiserver.v1.InferenceService/RunInferenceSSE',
+  'aiserver.v1.InferenceService/RecordAgentFollowupClassification',
+  'aiserver.v1.InferenceService/RecordAgentPostTurnLabeling',
+  'aiserver.v1.InferenceService/StartRunInferenceImagePrecaption',
+  // ── Native local-loop 联网/媒体工具本地执行 ──
+  'aiserver.v1.AiService/RunWebSearch',
+  'aiserver.v1.AiService/RunWebFetch',
+  'aiserver.v1.AiService/RunGenerateImage',
+]
+
 /**
  * BYOK_REDIRECT —— 仅在 byokMode === 'on' 时追加进生效白名单。
  *
@@ -46,6 +58,7 @@ export const BYOK_REDIRECT: readonly string[] = [
   'agent.v1.AgentService/RunSSE',
   'agent.v1.AgentService/UploadConversationBlobs',
   'aiserver.v1.BidiService/BidiAppend',
+  ...NATIVE_LOCAL_LOOP_REDIRECT,
 
   // ── 本地摘要持久化(BYOK Agent 配套) ──
   'aiserver.v1.ChatService/GetConversationSummary',

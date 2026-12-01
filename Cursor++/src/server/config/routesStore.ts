@@ -6,7 +6,7 @@
  */
 import type { ByokMode, RoutesConfig } from '../data/defaults'
 import { unwatchFile, watchFile } from 'node:fs'
-import { buildRedirectForMode, DEFAULT_ROUTES } from '../data/defaults'
+import { buildRedirectForMode, DEFAULT_ROUTES, NATIVE_LOCAL_LOOP_REDIRECT } from '../data/defaults'
 import { logger } from '../logger'
 import { readJsonOrNull, withSerial, writeJsonAtomic } from './atomic'
 import { getRoutesFilePath } from './paths'
@@ -27,6 +27,12 @@ function withFallback(loaded: Partial<RoutesConfig> | null): RoutesConfig {
   if (!loaded)
     return fallback
   const byokMode = normalizeByokMode(loaded.byokMode)
+  const redirect = Array.isArray(loaded.redirect) && loaded.redirect.length > 0
+    ? loaded.redirect.filter(route => route !== 'aiserver.v1.DashboardService/GetEffectiveUserPlugins')
+    : buildRedirectForMode(byokMode)
+  if (byokMode === 1) {
+    redirect.push(...NATIVE_LOCAL_LOOP_REDIRECT.filter(route => !redirect.includes(route)))
+  }
   return {
     $schemaVersion: loaded.$schemaVersion ?? fallback.$schemaVersion,
     byokMode,
@@ -38,9 +44,7 @@ function withFallback(loaded: Partial<RoutesConfig> | null): RoutesConfig {
       host: loaded.collector?.host ?? fallback.collector.host,
       port: loaded.collector?.port ?? fallback.collector.port,
     },
-    redirect: Array.isArray(loaded.redirect) && loaded.redirect.length > 0
-      ? loaded.redirect.filter(route => route !== 'aiserver.v1.DashboardService/GetEffectiveUserPlugins')
-      : buildRedirectForMode(byokMode),
+    redirect,
   }
 }
 

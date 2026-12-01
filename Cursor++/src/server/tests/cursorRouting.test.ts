@@ -45,13 +45,14 @@ function hashFixture() {
   return { app, extHost, actualHash }
 }
 
-it('keeps rev3 and rev4 routing compatible and requires rev5 for current localization', () => {
+it('recognizes rev3 through rev6 for routing and rev5 through rev6 for localization', () => {
   const { app } = hashFixture()
   const desktop = join(app, 'out/vs/workbench/workbench.desktop.main.js')
   const glass = join(app, 'out/vs/workbench/workbench.glass.main.js')
   const rev3 = '/* CURSOR-BYOK-HOOK-START */var revision="__byokHookRev3";'
   const rev4 = rev3.replace('Rev3', 'Rev4')
   const rev5 = rev3.replace('Rev3', 'Rev5')
+  const rev6 = rev3.replace('Rev3', 'Rev6')
   try {
     writeFileSync(desktop, rev3)
     expect(inspectCursorRoutingPatch(app)).toEqual({ present: true })
@@ -64,7 +65,11 @@ it('keeps rev3 and rev4 routing compatible and requires rev5 for current localiz
     writeFileSync(glass, rev4)
     expect(inspectCursorRoutingPatch(app)).toEqual({ present: true })
     expect(hasCursorI18nHook(app)).toBe(false)
-    writeFileSync(glass, ' '.repeat(200 * 1024) + rev5)
+    writeFileSync(glass, ' '.repeat(200 * 1024) + rev6)
+    expect(hasCursorI18nHook(app)).toBe(true)
+    writeFileSync(desktop, rev6)
+    writeFileSync(glass, rev6)
+    expect(inspectCursorRoutingPatch(app)).toEqual({ present: true })
     expect(hasCursorI18nHook(app)).toBe(true)
   }
   finally {

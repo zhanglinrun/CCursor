@@ -9,6 +9,7 @@
  * BidiAppend 写入消息，RunSSE 消费消息并驱动 LLM 调用。
  */
 import { fromBinary, toJson } from '@bufbuild/protobuf'
+import { Code, ConnectError } from '@connectrpc/connect'
 import { AgentClientMessageSchema } from '../../gen/agent_v1_pb'
 import { logger } from '../../logger'
 
@@ -181,19 +182,90 @@ export function markSessionClosed(session: AgentSession): void {
 
 const sessions = new Map<string, AgentSession>()
 
-export function getOrCreateSession(requestId: string): AgentSession {
-  let session = sessions.get(requestId)
-  if (!session) {
-    // 复用 createEphemeralSession —— 两处各自写字面量时,新增字段容易只补一处
-    session = createEphemeralSession(requestId)
-    sessions.set(requestId, session)
-    logger.debug({ requestId }, '[SESSION] created')
+interface AppendInbox {
+  unsequenced: Uint8Array[]
+  pending: Map<bigint, Uint8Array>
+  nextSeq: bigint
+  sawZero: boolean
+  receive?: (bytes: Uint8Array) => void
+  expiry: ReturnType<typeof setTimeout>
+}
+
+const appendInboxes = new Map<string, AppendInbox>()
+
+function getAppendInbox(requestId: string): AppendInbox {
+  const existing = appendInboxes.get(requestId)
+  if (existing)
+    return existing
+  const inbox: AppendInbox = {
+    unsequenced: [],
+    pending: new Map(),
+    nextSeq: 1n,
+    sawZero: false,
+    expiry: setTimeout(() => appendInboxes.delete(requestId), 60_000).unref(),
   }
+  appendInboxes.set(requestId, inbox)
+  return inbox
+}
+
+function drainAppends(inbox: AppendInbox): void {
+  if (!inbox.receive)
+    return
+  for (const bytes of inbox.unsequenced.splice(0))
+    inbox.receive(bytes)
+  if (!inbox.sawZero)
+    return
+  for (let bytes = inbox.pending.get(inbox.nextSeq); bytes; bytes = inbox.pending.get(inbox.nextSeq)) {
+    inbox.pending.delete(inbox.nextSeq++)
+    inbox.receive(bytes)
+  }
+}
+
+function claimAppendInbox(requestId: string, receive: (bytes: Uint8Array) => void): () => void {
+  const inbox = getAppendInbox(requestId)
+  if (inbox.receive)
+    throw new ConnectError('Bidi request ID is already in use', Code.AlreadyExists)
+  clearTimeout(inbox.expiry)
+  inbox.receive = receive
+  drainAppends(inbox)
+  return () => {
+    if (appendInboxes.get(requestId) === inbox)
+      appendInboxes.delete(requestId)
+  }
+}
+
+export function claimInferenceSession(requestId: string, receive: (bytes: Uint8Array) => void): () => void {
+  return claimAppendInbox(requestId, receive)
+}
+
+export function getOrCreateSession(requestId: string): AgentSession {
+  const existing = sessions.get(requestId)
+  if (existing)
+    return existing
+  const session = createEphemeralSession(requestId)
+  claimAppendInbox(requestId, bytes => decodeAgentAppend(session, bytes))
+  sessions.set(requestId, session)
+  logger.debug({ requestId }, '[SESSION] created')
   return session
 }
 
-/** BidiAppend 调用时，将消息推入 session 队列 */
-export function appendMessage(requestId: string, bytes: Uint8Array): void {
+export function appendMessage(requestId: string, bytes: Uint8Array, seqno = 0n): void {
+  const inbox = getAppendInbox(requestId)
+  // Cursor starts at zero. Legacy senders leave every seqno at its protobuf default.
+  if (seqno <= 0n && inbox.nextSeq === 1n) {
+    inbox.sawZero = true
+    inbox.unsequenced.push(bytes)
+  }
+  else if (seqno >= inbox.nextSeq && !inbox.pending.has(seqno)) {
+    inbox.pending.set(seqno, bytes)
+  }
+  drainAppends(inbox)
+}
+
+function decodeAgentAppend(session: AgentSession, bytes: Uint8Array): void {
+  const { requestId } = session
+  if (session.closed)
+    return
   try {
     const clientMsg = fromBinary(AgentClientMessageSchema, bytes)
     if (!clientMsg.message.case) {
@@ -202,7 +274,7 @@ export function appendMessage(requestId: string, bytes: Uint8Array): void {
     }
     const json = toJson(AgentClientMessageSchema, clientMsg) as Record<string, unknown>
     logger.info({ requestId, keys: Object.keys(json), protoBytes: bytes.length }, '[SESSION] appendMessage')
-    ingestSessionMessage(getOrCreateSession(requestId), json)
+    ingestSessionMessage(session, json)
   }
   catch (e) {
     logger.warn({ requestId, protoBytes: bytes.length, error: (e as Error).message }, '[SESSION] proto decode failed')
@@ -310,5 +382,10 @@ export function closeSession(requestId: string): void {
     markSessionClosed(session)
     sessions.delete(requestId)
     logger.debug({ requestId }, '[SESSION] closed')
+  }
+  const inbox = appendInboxes.get(requestId)
+  if (inbox && (session || !inbox.receive)) {
+    clearTimeout(inbox.expiry)
+    appendInboxes.delete(requestId)
   }
 }

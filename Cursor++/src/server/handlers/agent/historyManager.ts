@@ -9,6 +9,7 @@ import { restoreStoredMessage } from '../llm/storedTranscript'
 import { createRepairDiagnostics, hasRepairMutations, repairConversationHistory } from '../llm/transformMessages'
 import { decodeBlob, decodeLegacyHistoryBlob, encodeBlob } from './blob'
 import { cacheBlob, getCachedBlob } from './blobStore'
+import { prependTurnDynamicContext } from './protocol/messageBuilder'
 import { waitForMessageMatching } from './session'
 import { kvMessage } from './stream'
 import { normalizeBlobMessage, restoreBlobMessageToLLMMessage, toOfficialCoreMessages } from './transcript'
@@ -202,7 +203,12 @@ export function hasPreambleUserMessage(messages: LLMMessage[]): boolean {
   return messages.some(isPreambleUserMessage)
 }
 
-function syncConversationScaffold(messages: LLMMessage[], systemMessage: LLMMessage, preambleUserMessage: LLMMessage): { messages: LLMMessage[], systemReplaced: boolean, preambleReplaced: boolean } {
+function syncConversationScaffold(
+  messages: LLMMessage[],
+  systemMessage: LLMMessage,
+  preambleUserMessage: LLMMessage,
+  preserveExistingPreambleWhenSystemUnchanged = false,
+): { messages: LLMMessage[], systemReplaced: boolean, preambleReplaced: boolean } {
   const next = [...messages]
   let systemReplaced = false
   let preambleReplaced = false
@@ -215,8 +221,13 @@ function syncConversationScaffold(messages: LLMMessage[], systemMessage: LLMMess
 
   const preambleIndex = next.findIndex(isPreambleUserMessage)
   if (preambleIndex >= 0 && next[preambleIndex]?.content !== preambleUserMessage.content) {
-    next[preambleIndex] = preambleUserMessage
-    preambleReplaced = true
+    // 跨轮次同模型续聊时保留原 preamble，避免光标/切文件/@附件变动打穿整段历史对话的
+    // Prompt Cache；本轮动态上下文改挂到尾部 currentUserMessage。
+    // 若 system prompt 本身已变更（切模型族/切模式），则仍替换 preamble 保持一致。
+    if (!preserveExistingPreambleWhenSystemUnchanged || systemReplaced) {
+      next[preambleIndex] = preambleUserMessage
+      preambleReplaced = true
+    }
   }
 
   return { messages: next, systemReplaced, preambleReplaced }
@@ -338,11 +349,14 @@ export function* rebuildConversationHistory(params: {
   currentUserMessage: LLMMessage
   systemContent: string
   preambleUserContent: string
+  /** 仅属于当前轮次的动态上下文；提供后跨轮次同模型续聊不覆写历史 preamble，改为前置到本轮消息尾部以保住 Prompt Cache。 */
+  turnDynamicContext?: string
   sendSystemScaffoldBlob: (data: { role: string, content: unknown, toolCallId?: string, toolName?: string, isError?: boolean }) => Generator<AgentServerMessage, void, void>
   sendOrderedBlob: (data: { role: string, content: unknown, toolCallId?: string, toolName?: string, isError?: boolean }) => Generator<AgentServerMessage, void, void>
-}): Generator<AgentServerMessage, { messages: LLMMessage[], insertedPrependUserTexts: string[] }, void> {
+}): Generator<AgentServerMessage, { messages: LLMMessage[], insertedPrependUserTexts: string[], currentUserContent: LLMMessage['content'] }, void> {
   let messages: LLMMessage[] = []
   let insertedPrependUserTexts: string[] = []
+  let effectiveCurrentUserMessage = params.currentUserMessage
 
   if (params.historyBlobIds.length > 0) {
     const historyEntries = hydrateHistoryEntries(params.historyBlobIds)
@@ -354,7 +368,14 @@ export function* rebuildConversationHistory(params: {
 
     messages = historyEntries.map(entry => entry.message)
 
-    const scaffoldSynced = syncConversationScaffold(messages, params.systemMessage, params.preambleUserMessage)
+    const preservePreambleForCache = params.turnDynamicContext !== undefined
+    const hadExistingPreamble = hasPreambleUserMessage(messages)
+    const scaffoldSynced = syncConversationScaffold(
+      messages,
+      params.systemMessage,
+      params.preambleUserMessage,
+      preservePreambleForCache,
+    )
     messages = scaffoldSynced.messages
     if (scaffoldSynced.systemReplaced || scaffoldSynced.preambleReplaced) {
       logger.debug({
@@ -376,8 +397,15 @@ export function* rebuildConversationHistory(params: {
       yield* params.sendOrderedBlob({ role: 'user', content: params.preambleUserContent })
     }
 
+    if (preservePreambleForCache && hadExistingPreamble && !scaffoldSynced.preambleReplaced && params.turnDynamicContext) {
+      effectiveCurrentUserMessage = {
+        ...params.currentUserMessage,
+        content: prependTurnDynamicContext(params.currentUserMessage.content, params.turnDynamicContext),
+      }
+    }
+
     ({ messages, insertedTexts: insertedPrependUserTexts } = mergePrependUserMessages(messages, params.prependUserMessages))
-    messages.push(params.currentUserMessage)
+    messages.push(effectiveCurrentUserMessage)
   }
   else {
     messages.push(params.systemMessage)
@@ -387,7 +415,7 @@ export function* rebuildConversationHistory(params: {
     yield* params.sendOrderedBlob({ role: 'user', content: params.preambleUserContent });
 
     ({ messages, insertedTexts: insertedPrependUserTexts } = mergePrependUserMessages(messages, params.prependUserMessages))
-    messages.push(params.currentUserMessage)
+    messages.push(effectiveCurrentUserMessage)
   }
 
   const diagnostics = createRepairDiagnostics(messages.length)
@@ -400,5 +428,6 @@ export function* rebuildConversationHistory(params: {
   return {
     messages: repaired,
     insertedPrependUserTexts,
+    currentUserContent: effectiveCurrentUserMessage.content,
   }
 }

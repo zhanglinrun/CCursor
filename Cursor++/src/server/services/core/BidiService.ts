@@ -3,8 +3,7 @@
  *
  * 1 方法:
  *   - BidiAppend (unary) — 向 bidi 流追加消息
- *     SSE 降级模式下，客户端通过此方法发送 AgentClientMessage，
- *     requestId 关联到 RunSSE，载荷为 raw data_binary 或旧版 hex data。
+ *     requestId 关联到 RunSSE 或 RunInferenceSSE，载荷为 raw data_binary 或旧版 hex data。
  *
  * Transport: backendUrl (api2.cursor.sh)
  */
@@ -29,7 +28,7 @@ export default (router: ConnectRouter) => {
       else {
         const bytes = binary ? req.dataBinary : Buffer.from(hex, 'hex')
         logger.info({ requestId, seqno, via: binary ? 'dataBinary' : 'data', bytes: bytes.length }, '[SVC] BidiAppend')
-        appendMessage(requestId, bytes)
+        appendMessage(requestId, bytes, req.appendSeqno)
       }
       return {}
     },

@@ -49,12 +49,12 @@ import { existsSync, readFileSync, writeFileSync } from 'fs';
 import * as acorn from 'acorn';
 import { createBackup } from './backup.js';
 import { updateChecksums } from './checksum.js';
-import { findAgentHostAssignment, SERVICE_ANCHOR } from './agent-host-topology.js';
+import { AGENT_HOST_GATE_MARKER, findAgentHostAssignment, SERVICE_ANCHOR } from './agent-host-topology.js';
 
 const TAG = 'agent-host-gate';
 
 /** 幂等标记 —— 同时作为"已修补"的检测依据 */
-export const AGENT_HOST_GATE_MARKER = '/*BYOK-AGENT-HOST-GATE-OFF*/';
+export { AGENT_HOST_GATE_MARKER };
 
 /** 兜底: 任意字段赋值 */
 const FIELD_NEEDLES = ['_agentHostEnabled=', '_topologyEnabled='];

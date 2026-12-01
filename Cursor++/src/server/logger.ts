@@ -149,10 +149,90 @@ const channelStream = new Writable({
   },
 })
 
-// pino 级别设为 trace (发射所有) — 过滤交给 LogOutputChannel (每窗口独立)
-// 用户通过 VS Code 命令 "Developer: Set Log Level..." 或 Output 面板 UI 切换
+// pino 默认级别设为 trace（兼容无窗口上下文的单测环境）；
+// 运行期由 extension.ts 与 /byok/log-stream 同步各窗口的 LogOutputChannel 级别，
+// 自动收紧到所有活跃窗口中最低需求级别（默认 info），避免高频 debug/trace 逐 token 序列化和 SSE 推送。
 export const logger = pino({ level: 'trace' }, channelStream)
 export const streamLogger = pino({ level: 'trace' }, channelStream)
+
+const LOG_LEVEL_RANK: Record<LogLevel, number> = {
+  trace: 10,
+  debug: 20,
+  info: 30,
+  warn: 40,
+  error: 50,
+}
+
+export function parseLogLevel(value: unknown): LogLevel | null {
+  if (typeof value !== 'string')
+    return null
+  switch (value.toLowerCase()) {
+    case 'trace':
+    case 'debug':
+    case 'info':
+    case 'warn':
+    case 'error':
+      return value.toLowerCase() as LogLevel
+    default:
+      return null
+  }
+}
+
+let ownerLogLevel: LogLevel | null = null
+const windowLogLevels = new Map<number, LogLevel>()
+let fileLoggingActive = false
+
+function computeEffectiveLogLevel(): LogLevel {
+  if (ownerLogLevel === null && windowLogLevels.size === 0 && !fileLoggingActive)
+    return 'trace'
+  let minLevel: LogLevel = fileLoggingActive ? 'debug' : 'info'
+  if (ownerLogLevel !== null && LOG_LEVEL_RANK[ownerLogLevel] < LOG_LEVEL_RANK[minLevel])
+    minLevel = ownerLogLevel
+  for (const level of windowLogLevels.values()) {
+    if (LOG_LEVEL_RANK[level] < LOG_LEVEL_RANK[minLevel])
+      minLevel = level
+  }
+  return minLevel
+}
+
+function syncEffectiveLogLevel(): void {
+  const next = computeEffectiveLogLevel()
+  if (logger.level !== next)
+    logger.level = next
+  if (streamLogger.level !== next)
+    streamLogger.level = next
+}
+
+export function setOwnerLogLevel(level: LogLevel | null): void {
+  ownerLogLevel = level
+  syncEffectiveLogLevel()
+}
+
+export function setWindowLogLevel(windowId: number, level: LogLevel): void {
+  windowLogLevels.set(windowId, level)
+  syncEffectiveLogLevel()
+}
+
+export function removeWindowLogLevel(windowId: number): void {
+  windowLogLevels.delete(windowId)
+  syncEffectiveLogLevel()
+}
+
+export function setFileLoggingActive(active: boolean): void {
+  fileLoggingActive = active
+  syncEffectiveLogLevel()
+}
+
+export function resetLogLevelFilters(): void {
+  ownerLogLevel = null
+  windowLogLevels.clear()
+  fileLoggingActive = false
+  syncEffectiveLogLevel()
+}
+
+export function isDebugLoggingEnabled(): boolean {
+  return logger.isLevelEnabled('debug')
+}
 
 /**
  * 连接 LogOutputChannel。在 extension.activate() 中调用。

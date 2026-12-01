@@ -26,7 +26,7 @@ export type LLMContentBlock
   = | { type: 'text', text: string }
     | { type: 'image', mimeType: string, data: string }
     | { type: 'thinking', text: string, signature?: string, sourceModel?: string, providerOptions?: Record<string, unknown> }
-    | { type: 'tool_use', id: string, name: string, input: Record<string, unknown> }
+    | { type: 'tool_use', id: string, name: string, input: Record<string, unknown>, providerOptions?: Record<string, unknown> }
     | { type: 'tool_result', toolUseId: string, toolName?: string, content: string, isError?: boolean, toolResult?: ToolResultMetadata }
 
 export type LLMToolResultBlock = Extract<LLMContentBlock, { type: 'tool_result' }>
@@ -41,11 +41,11 @@ export interface LLMTool {
 /** Streaming delta 事件 */
 export type LLMStreamEvent
   = | { type: 'thinking_delta', text: string }
-    | { type: 'thinking_done', signature?: string }
+    | { type: 'thinking_done', signature?: string, redactedData?: string }
     | { type: 'text_delta', text: string }
-    | { type: 'tool_use_start', id: string, name: string }
+    | { type: 'tool_use_start', id: string, name: string, thoughtSignature?: string }
     | { type: 'tool_use_delta', id: string, input: string }
-    | { type: 'tool_use_done', id: string, arguments?: string }
+    | { type: 'tool_use_done', id: string, arguments?: string, thoughtSignature?: string }
     | { type: 'done', usage: LLMUsage, stopReason: 'end_turn' | 'tool_use' | 'max_tokens' | string }
 
 /** Token 用量 */

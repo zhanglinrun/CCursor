@@ -71,7 +71,8 @@ export class AnthropicProvider implements LLMProvider {
 
   async* stream(request: LLMStreamRequest): AsyncIterable<LLMStreamEvent> {
     const diagnostics = createTransformDiagnostics('anthropic', request.messages.length)
-    const transformed = transformMessages(request.messages, 'anthropic', diagnostics, request.model)
+    const advertisedToolNames = request.tools?.length ? new Set(request.tools.map(t => t.name)) : undefined
+    const transformed = transformMessages(request.messages, 'anthropic', diagnostics, request.model, advertisedToolNames)
     if (hasTransformMutations(diagnostics)) {
       logger.debug({
         provider: 'anthropic',
@@ -138,7 +139,7 @@ export class AnthropicProvider implements LLMProvider {
     const stream = betas.length > 0
       ? this.client.beta.messages.stream({ ...params, betas } as any, options)
       : this.client.messages.stream(params, options)
-    const contentBlocks = new Map<number, { type: string, id?: string, name?: string, signature?: string }>()
+    const contentBlocks = new Map<number, { type: string, id?: string, name?: string, signature?: string, redactedData?: string }>()
 
     for await (const event of stream) {
       switch (event.type) {
@@ -150,6 +151,9 @@ export class AnthropicProvider implements LLMProvider {
           }
           else if (block.type === 'thinking') {
             contentBlocks.set(event.index, { type: block.type, signature: '' })
+          }
+          else if (block.type === 'redacted_thinking') {
+            contentBlocks.set(event.index, { type: block.type, redactedData: (block as { data?: string }).data ?? '' })
           }
           else {
             contentBlocks.set(event.index, { type: block.type })
@@ -181,6 +185,9 @@ export class AnthropicProvider implements LLMProvider {
           const blockMeta = contentBlocks.get(event.index)
           if (blockMeta?.type === 'thinking') {
             yield { type: 'thinking_done', signature: blockMeta.signature }
+          }
+          else if (blockMeta?.type === 'redacted_thinking') {
+            yield { type: 'thinking_done', redactedData: blockMeta.redactedData ?? '' }
           }
           else if (blockMeta?.type === 'tool_use' && blockMeta.id) {
             yield { type: 'tool_use_done', id: blockMeta.id }

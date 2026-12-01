@@ -232,9 +232,29 @@ export function encodeAnthropicRequestMessages(messages: LLMMessage[]): {
   system: Anthropic.MessageCreateParamsStreaming['system'] | undefined
   messages: Anthropic.MessageParam[]
 } {
-  const systemMessage = messages.find(m => m.role === 'system')
+  const systemMessages = messages.filter(m => m.role === 'system')
+  let system: Anthropic.MessageCreateParamsStreaming['system'] | undefined
+  if (systemMessages.length === 1) {
+    system = toAnthropicSystem(systemMessages[0].content)
+  }
+  else if (systemMessages.length > 1) {
+    const blocks: Anthropic.TextBlockParam[] = []
+    for (const msg of systemMessages) {
+      if (typeof msg.content === 'string') {
+        if (msg.content)
+          blocks.push({ type: 'text', text: msg.content })
+      }
+      else {
+        for (const block of msg.content) {
+          if (block.type === 'text' && block.text)
+            blocks.push({ type: 'text', text: block.text })
+        }
+      }
+    }
+    system = blocks.length > 0 ? blocks : undefined
+  }
   return {
-    system: systemMessage ? toAnthropicSystem(systemMessage.content) : undefined,
+    system,
     messages: messages
       .filter(m => m.role !== 'system')
       .map(m => toAnthropicMessage(m)),
@@ -292,14 +312,37 @@ function toAnthropicSystem(content: LLMMessage['content']): Anthropic.MessageCre
     .map(block => ({ type: 'text' as const, text: block.text }))
 }
 
+function toAnthropicToolResultContent(
+  text: string,
+  images?: Array<Extract<LLMContentBlock, { type: 'image' }>>,
+): Anthropic.ToolResultBlockParam['content'] {
+  if (!images?.length)
+    return text
+  const parts: Array<Anthropic.TextBlockParam | Anthropic.ImageBlockParam> = []
+  if (text)
+    parts.push({ type: 'text', text })
+  for (const img of images) {
+    parts.push({
+      type: 'image',
+      source: {
+        type: 'base64',
+        media_type: img.mimeType as 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp',
+        data: img.data,
+      },
+    })
+  }
+  return parts
+}
+
 function toAnthropicMessage(msg: LLMMessage): Anthropic.MessageParam {
   if (msg.role === 'tool') {
+    const text = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content)
     return {
       role: 'user',
       content: [{
         type: 'tool_result',
         tool_use_id: msg.toolCallId ?? '',
-        content: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content),
+        content: toAnthropicToolResultContent(text, msg.toolResult?.images),
         ...(typeof msg.isError === 'boolean' ? { is_error: msg.isError } : {}),
       }],
     }
@@ -328,23 +371,28 @@ function toAnthropicMessage(msg: LLMMessage): Anthropic.MessageParam {
       case 'tool_use':
         blocks.push({ type: 'tool_use', id: block.id, name: block.name, input: block.input })
         break
-      case 'thinking':
+      case 'thinking': {
+        // redacted_thinking → 原样回传 (Anthropic Claude)
         // 有 signature → 带签名回传（Anthropic Claude）
-        // 无 signature 但有 text → 降级为 text
-        // 无 signature + 空 text → 仍编码为 thinking（DeepSeek 要求空 reasoning_content 回传）
+        // 无 signature 但有 text / 空 text → 仍编码为 thinking（DeepSeek 要求空 reasoning_content 回传）
         // transformMessages 已对跨 model 做了降级，到此处的 thinking 块都是同 model 的
-        if (block.signature) {
+        const cursorOpts = block.providerOptions?.cursor as { isRedacted?: boolean, redactedData?: string } | undefined
+        if (cursorOpts?.isRedacted && typeof cursorOpts.redactedData === 'string') {
+          blocks.push({ type: 'redacted_thinking', data: cursorOpts.redactedData } as any)
+        }
+        else if (block.signature) {
           blocks.push({ type: 'thinking', thinking: block.text, signature: block.signature } as any)
         }
         else {
           blocks.push({ type: 'thinking', thinking: block.text ?? '', signature: '' } as any)
         }
         break
+      }
       case 'tool_result':
         blocks.push({
           type: 'tool_result',
           tool_use_id: block.toolUseId,
-          content: block.content,
+          content: toAnthropicToolResultContent(block.content, block.toolResult?.images),
           ...(typeof block.isError === 'boolean' ? { is_error: block.isError } : {}),
         })
         break
@@ -451,7 +499,11 @@ export function encodeGeminiRequestMessages(messages: LLMMessage[]): {
   systemInstruction: string | undefined
   contents: Content[]
 } {
-  const systemMessage = messages.find(m => m.role === 'system')
+  const systemText = messages
+    .filter(m => m.role === 'system')
+    .map(m => collapseTextContent(m.content))
+    .filter(Boolean)
+    .join('\n\n')
   const rawContents = messages
     .filter(m => m.role !== 'system')
     .map(m => toGeminiContent(m))
@@ -475,7 +527,7 @@ export function encodeGeminiRequestMessages(messages: LLMMessage[]): {
   }
 
   return {
-    systemInstruction: systemMessage ? collapseTextContent(systemMessage.content) : undefined,
+    systemInstruction: systemText || undefined,
     contents,
   }
 }
@@ -490,8 +542,20 @@ export function encodeGeminiTools(tools: LLMTool[] | undefined): Tool[] | undefi
   })) }]
 }
 
+function toGeminiFunctionResponseParts(images?: Array<Extract<LLMContentBlock, { type: 'image' }>>) {
+  if (!images?.length)
+    return undefined
+  return images.map(img => ({
+    inlineData: {
+      mimeType: img.mimeType,
+      data: img.data,
+    },
+  }))
+}
+
 function toGeminiContent(msg: LLMMessage): Content {
   if (msg.role === 'tool') {
+    const mediaParts = toGeminiFunctionResponseParts(msg.toolResult?.images)
     return {
       role: 'user',
       parts: [{
@@ -502,6 +566,7 @@ function toGeminiContent(msg: LLMMessage): Content {
             content: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content),
             isError: msg.isError ?? false,
           },
+          ...(mediaParts ? { parts: mediaParts } : {}),
         },
       }],
     }
@@ -527,6 +592,7 @@ function toGeminiContent(msg: LLMMessage): Content {
       }
     }
     if (block.type === 'tool_result') {
+      const mediaParts = toGeminiFunctionResponseParts(block.toolResult?.images)
       return {
         functionResponse: {
           name: block.toolName ?? '',
@@ -535,14 +601,20 @@ function toGeminiContent(msg: LLMMessage): Content {
             content: block.content,
             isError: block.isError ?? false,
           },
+          ...(mediaParts ? { parts: mediaParts } : {}),
         },
       }
     }
-    if (block.type === 'tool_use')
+    if (block.type === 'tool_use') {
       // Gemini SDK FunctionCall 定义含 id?(optional), 但 API 后端当前不接受此字段
       // (传 id → 400 INVALID_ARGUMENT "Unknown name 'id' at function_call")。
-      // 仅发 name + args; 待 API 支持后可恢复 id 透传。
-      return { functionCall: { name: block.name, args: block.input } }
+      // 仅发 name + args，以及 Gemini 2.5/3 必需的 thoughtSignature (在 Part 级别)。
+      const thoughtSignature = (block.providerOptions?.cursor as { geminiThoughtSignature?: string } | undefined)?.geminiThoughtSignature
+      return {
+        functionCall: { name: block.name, args: block.input },
+        ...(thoughtSignature ? { thoughtSignature } : {}),
+      } as Part
+    }
     return { text: '' }
   })
 
@@ -642,10 +714,22 @@ export function encodeResponsesInput(messages: LLMMessage[]): ResponsesEncodedIn
     }
 
     if (msg.role === 'tool') {
+      const text = typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content)
+      const images = msg.toolResult?.images
+      const output = images?.length
+        ? [
+            ...(text ? [{ type: 'input_text' as const, text }] : []),
+            ...images.map(img => ({
+              type: 'input_image' as const,
+              image_url: `data:${img.mimeType};base64,${img.data}`,
+              detail: 'high' as const,
+            })),
+          ]
+        : text
       items.push({
         type: 'function_call_output',
         call_id: msg.toolCallId ?? '',
-        output: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content),
+        output,
       } as ResponseInputItem.FunctionCallOutput)
       continue
     }

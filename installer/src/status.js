@@ -11,7 +11,7 @@ import { PROVIDERS_FILE_NAME, ROUTES_FILE_NAME } from './defaults.js';
 import { needsProxy39Patch, isProxy39Patched, getProxy39Target } from './patch-proxy-39.js';
 import { inspectAlwaysLocalPatch } from './patch-always-local.js';
 import { getAgentHostBackupTargets, inspectAgentHostPatch } from './patch-agent-host.js';
-import { inspectAgentHostGatePatch } from './patch-agent-host-gate.js';
+import { hasAgentHostTopology, isAgentHostTopologyGuarded } from './agent-host-topology.js';
 import { isInjectCurrent, isInjectPatched } from './patch-inject.js';
 import { inspectVerifiedHashSync } from './inject.js';
 
@@ -34,41 +34,20 @@ export async function status() {
   const extInstalled = isExtensionInstalled(paths);
   console.log(extInstalled ? ok('Extension installed') : fail('Extension not installed'));
 
-  // Inject (desktop)
-  if (existsSync(paths.workbenchJs)) {
-    const wb = readFileSync(paths.workbenchJs, 'utf-8');
-    const injected = isInjectPatched(wb);
-    console.log(!injected ? fail('Renderer hook not injected (desktop)')
-      : isInjectCurrent(wb) ? ok('Renderer hook injected (desktop)')
-        : fail('Renderer hook outdated (desktop) — run "ccursor inject"'));
-  } else {
-    console.log(na('workbench.desktop.main.js not found'));
-  }
-
-  // Inject (glass / Agent Window)
-  if (existsSync(paths.glassJs)) {
-    const gl = readFileSync(paths.glassJs, 'utf-8');
-    const injected = isInjectPatched(gl);
-    console.log(!injected ? fail('Renderer hook not injected (glass)')
-      : isInjectCurrent(gl) ? ok('Renderer hook injected (glass)')
-        : fail('Renderer hook outdated (glass) — run "ccursor inject"'));
-  } else {
-    console.log(na('workbench.glass.main.js not found (pre-3.8)'));
-  }
-
-  // Agent Host gate (Cursor 3.23+) — 强制 legacy 拓扑
-  const gateTargets = inspectAgentHostGatePatch(paths);
-  const gateRelevant = gateTargets.some(g => g.present && g.hasAnchor);
-  if (!gateRelevant) {
-    console.log(na('cursor_agent_host topology not present (pre-3.23)'));
-  }
-  else {
-    for (const g of gateTargets) {
-      if (!g.present) continue;
-      if (!g.hasAnchor) continue;
-      console.log(g.patched
-        ? ok(`Agent Host gate forced off (${g.label})`)
-        : fail(`Agent Host gate still enabled (${g.label}) — remote windows will bypass BYOK`));
+  for (const [file, label] of [[paths.workbenchJs, 'desktop'], [paths.glassJs, 'glass']]) {
+    if (!existsSync(file)) {
+      console.log(na(`workbench.${label}.main.js not found`));
+      continue;
+    }
+    const wb = readFileSync(file, 'utf-8');
+    const current = isInjectCurrent(wb);
+    console.log(current ? ok(`Renderer hook injected (${label})`)
+      : isInjectPatched(wb) ? fail(`Renderer hook outdated (${label}) — run "ccursor inject"`)
+        : fail(`Renderer hook not injected (${label})`));
+    if (hasAgentHostTopology(wb)) {
+      console.log(current && isAgentHostTopologyGuarded(wb)
+        ? ok(`Agent Host topology guarded (local: enabled under BYOK, remote: legacy fallback) — ${label}`)
+        : fail(`Agent Host topology needs the current renderer hook (${label}) — run "ccursor inject"`));
     }
   }
 
@@ -97,8 +76,8 @@ export async function status() {
     console.log(agentHost.wait ? ok('Agent Host server wait active') : fail('Agent Host server wait missing'));
     if (agentHost.turnRouteRequired) {
       console.log(agentHost.turnRoute
-        ? ok('Agent Host turn route guarded (BYOK → connect, OFF unchanged)')
-        : fail('Agent Host turn route unguarded (BYOK turns may reach managed-local)'));
+        ? ok('Agent Host local-loop startup and turn routing guarded')
+        : fail('Agent Host local-loop routing guard needs an upgrade'));
     }
     else if (agentHost.entryValid) {
       console.log(na('Agent Host turn router not present (pre-3.16.29)'));

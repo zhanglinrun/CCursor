@@ -72,3 +72,30 @@ const cfg = { featureGate: "nal_websocket_client" };
 `;
   assert.throws(() => disableAgentWebSocket(noOrigins, 'test.js'), /expected at least one Agent WebSocket accepted-origin set, found 0/);
 });
+
+test('upgrades a disabled NAL stack and disables every inference gate value', () => {
+  const old = disableAgentWebSocket(`${BASE_STACK}
+const nal = "nal_websocket_client";
+const origins = new Set(["https://api.playground.cursor.sh", "https://api2.cursor.sh"]);
+`).source;
+  const source = old + `
+function createRunInferenceWebSocketSelection() {
+  return ["run_inference_websocket_client", \`run_inference_websocket_client\`];
+}
+const schema = {"run_inference_websocket_client": true};
+`;
+  assert.equal(isAgentWebSocketDisabled(source), false);
+  const upgraded = disableAgentWebSocket(source);
+  assert.equal((upgraded.source.match(/"__byok_disabled_run_inference_websocket_client"/g) ?? []).length, 2);
+  assert.match(upgraded.source, /"run_inference_websocket_client": true/);
+  assert.equal(isAgentWebSocketDisabled(upgraded.source), true);
+  assert.equal(disableAgentWebSocket(upgraded.source).changed, false);
+});
+
+test('disables an independent inference WebSocket chunk', () => {
+  const source = 'function createRunInferenceWebSocketSelection(){return "run_inference_websocket_client"}';
+  const patched = disableAgentWebSocket(source);
+  assert.equal(patched.changed, true);
+  assert.equal(isAgentWebSocketDisabled(patched.source), true);
+  assert.throws(() => disableAgentWebSocket(source.replace('run_inference_websocket_client', 'changed_gate')), /expected at least one run_inference_websocket_client/);
+});

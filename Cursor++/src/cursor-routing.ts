@@ -112,10 +112,12 @@ export function hasCursorRoutingPatch(appRoot: string): boolean {
 
 export function hasCursorI18nHook(appRoot: string): boolean {
   const workbench = join(appRoot, 'out', 'vs', 'workbench')
-  const revision = '__byokHookRev5'
+  const supportsI18n = (file: string, optional = false) =>
+    containsMarker(file, '__byokHookRev6', optional, 256 * 1024)
+    || containsMarker(file, '__byokHookRev5', optional, 256 * 1024)
   try {
-    return containsMarker(join(workbench, 'workbench.desktop.main.js'), revision, false, 256 * 1024)
-      && containsMarker(join(workbench, 'workbench.glass.main.js'), revision, true, 256 * 1024)
+    return supportsI18n(join(workbench, 'workbench.desktop.main.js'))
+      && supportsI18n(join(workbench, 'workbench.glass.main.js'), true)
   }
   catch {
     return false

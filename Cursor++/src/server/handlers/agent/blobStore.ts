@@ -1,4 +1,4 @@
-import { loadPersistedBlob, persistBlob } from '../../database/blobs'
+import { loadPersistedBlob, loadPersistedBlobsBatch, persistBlob } from '../../database/blobs'
 /**
  * Blob Store — Server 端 blob 缓存
  *
@@ -54,9 +54,23 @@ export function getCachedBlob(blobId: string): string | undefined {
  * 应在进入 generator/hot path 之前调用一次，确保后续 getCachedBlob 同步命中。
  */
 export async function warmupBlobsAsync(blobIds: string[]): Promise<void> {
-  const missing = blobIds.filter(id => !blobCache.has(id))
+  const missing = [...new Set(blobIds)].filter(id => id && !blobCache.has(id))
   if (missing.length === 0)
     return
+
+  try {
+    if (typeof loadPersistedBlobsBatch === 'function') {
+      const loaded = await loadPersistedBlobsBatch(missing)
+      for (const [id, data] of loaded)
+        blobCache.set(id, data)
+      if (blobCache.size > BLOB_CACHE_MAX_ENTRIES)
+        cleanupBlobCache(BLOB_CACHE_MAX_ENTRIES)
+      return
+    }
+  }
+  catch (err) {
+    logger.warn({ count: missing.length, error: (err as Error).message }, '[SESSION] warmupBlobsBatch failed, falling back to single lookups')
+  }
 
   await Promise.all(missing.map(async (id) => {
     try {

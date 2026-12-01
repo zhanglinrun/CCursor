@@ -1,126 +1,235 @@
 /**
- * Agent Host turn 路由守卫 (Cursor 3.16.29+).
- *
- * Agent Host 在每个 turn 前选择运行时:
- *   - connect       → agent.v1.AgentService/RunSSE           (BYOK server 已实现)
- *   - managed-local → aiserver.v1.InferenceService/RunInferenceSSE (BYOK 未实现, 直发官方)
- * 判定链 (gate agent_host_local_loop 开启 + 模型无 apiKey 凭据 …) 最终落到
- * `{runtime:"managed-local",reason:"eligible"}`。BYOK 模型来自 AvailableModels, 不带凭据,
- * 于是被送往 managed-local → 官方 → "Taking longer than expected" / Unknown model ID (Issue #34)。
- *
- * 改写: 仅当 BYOK 接管 RunSSE 时 (同进程路由 payload 暴露的 __byokRpcRouted, 随 routes.json 热更新)
- * 才改为 Cursor 自己给「带凭据模型」用的 connect 分支; BYOK OFF 时原分支不变, 官方 local-loop 照常。
- *
- *   {runtime:"managed-local",reason:"eligible"}
- *   ⇒ (globalThis.__byokRpcRouted&&globalThis.__byokRpcRouted("/agent.v1.AgentService/RunSSE")
- *        ? {runtime:"connect",reason:"byok-connect-routed",disposition:"fallback"}
- *        : {runtime:"managed-local",reason:"eligible"})
- *
- * 版本边界: 3.16.29–3.18.25 位于懒加载 chunk, 3.19.19+ 在 dist/main.js; 守卫按内容扫描全部 dist 文件。
- * 定位用 AST (对象字面量恰好两个属性且值为字面量), 不用正则; 有路由指纹却找不到目标 → 抛错 (fail closed)。
+ * Cursor 3.16.29+ distributes the turn router between main.js and lazy chunks.
+ * Keep the native loop available for BYOK, and retain Cursor's gate checks
+ * and route decisions when the inference RPC is not routed locally.
  */
 import * as acorn from 'acorn';
 import * as walk from 'acorn-walk';
 
 export const TURN_ROUTE_MARKER = '__byokTurnRouteGuard';
-const ROUTED_PATH = '/agent.v1.AgentService/RunSSE';
-// 路由模块指纹: 3.19.19+ logger 名 local-loop-turn-router; 3.16.29–3.18.25 为 turn-routing
+const ELIGIBLE_MARKER = '/*__byokTurnRouteGuardV2*/';
+const UNSUPPORTED_MARKER = '/*__byokUnsupportedTurnGuard*/';
+const GATES_MARKER = '/*__byokTurnGateGuard*/';
+const STARTUP_MARKER = '/*__byokLocalLoopStartupGuard*/';
+const STARTUP_LOG = 'Failed to evaluate agent_host_local_loop';
+const LOOP_GATE = 'agent_host_local_loop';
 const ROUTER_FINGERPRINTS = ['local-loop-turn-router', 'agent-host:turn-routing'];
+const BYOK_INFERENCE = '__byokInference';
+const routed = path => `globalThis.__byokRpcRouted&&globalThis.__byokRpcRouted("${path}")`;
+const INFERENCE_ROUTED = routed('/aiserver.v1.InferenceService/RunInferenceSSE');
+const CONNECT_ROUTED = routed('/agent.v1.AgentService/RunSSE');
 const CONNECT_ROUTE = '{runtime:"connect",reason:"byok-connect-routed",disposition:"fallback"}';
+const GATE_REASONS = new Set(['gate-reader-unavailable', 'gate-check-failed', 'gate-off', 'enrollment-denied']);
+
+const keyName = node => node?.type === 'Identifier' ? node.name : node?.value;
+const isFunction = node => ['ArrowFunctionExpression', 'FunctionExpression', 'FunctionDeclaration'].includes(node.type);
+const unwrap = node => node?.type === 'ParenthesizedExpression' ? unwrap(node.expression) : node;
 
 function parseBundle(source, label) {
   try {
-    return acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'script' });
+    return acorn.parse(source, { ecmaVersion: 'latest', sourceType: 'script', preserveParens: true });
   }
   catch (error) {
     throw new Error(`${label} JavaScript parse failed: ${error.message}`);
   }
 }
 
-const keyName = p => (p.key?.type === 'Identifier' ? p.key.name : (p.key?.type === 'Literal' ? p.key.value : null));
-
-/** 目标: 恰好 {runtime:"managed-local", reason:"eligible"} 两个属性, 值为字符串字面量 */
 function isEligibleRoute(node) {
-  if (node.type !== 'ObjectExpression' || node.properties.length !== 2) return false;
-  const props = {};
-  for (const p of node.properties) {
-    if (p.type !== 'Property' || p.computed || p.value.type !== 'Literal') return false;
-    props[keyName(p)] = p.value.value;
-  }
-  return props.runtime === 'managed-local' && props.reason === 'eligible';
+  if (node.properties.length !== 2) return false;
+  return [['runtime', 'managed-local'], ['reason', 'eligible']].every(([key, value]) =>
+    node.properties.some(p => p.type === 'Property' && !p.computed && keyName(p.key) === key
+      && p.value.type === 'Literal' && p.value.value === value));
 }
 
-/** 是否已被本守卫包住: 父节点为三元表达式且 test 引用 __byokRpcRouted */
-function isGuarded(ancestors, source) {
-  const parent = ancestors[ancestors.length - 2];
-  return parent?.type === 'ConditionalExpression'
-    && parent.alternate === ancestors[ancestors.length - 1]
-    && source.slice(parent.test.start, parent.test.end).includes('__byokRpcRouted');
-}
-
-function scanTurnRoutes(source, label) {
-  const ast = parseBundle(source, label);
-  const unguarded = [];
-  let guarded = 0;
-  walk.ancestor(ast, {
-    ObjectExpression(node, _state, ancestors) {
-      if (!isEligibleRoute(node)) return;
-      if (isGuarded(ancestors, source)) guarded++;
-      else unguarded.push(node);
+function scanGateSection(fn, source, label) {
+  if (fn?.body.type !== 'BlockStatement') return null;
+  const statements = new Set();
+  const reasons = new Set();
+  const reasonLiterals = new Set();
+  walk.ancestor(fn.body, {
+    Literal(node, _state, ancestors) {
+      if (GATE_REASONS.has(node.value) && !ancestors.some(isFunction)) reasonLiterals.add(node.value);
+    },
+    ReturnStatement(node, _state, ancestors) {
+      if (ancestors.some(isFunction)) return;
+      let result = unwrap(node.argument);
+      if (result?.type === 'SequenceExpression') result = unwrap(result.expressions.at(-1));
+      if (result?.type !== 'CallExpression' || result.arguments.length !== 1) return;
+      const reason = result.arguments[0].value;
+      if (!GATE_REASONS.has(reason)) return;
+      reasons.add(reason);
+      statements.add(ancestors[1]);
     },
   });
-  return { unguarded, guarded };
+  if (reasonLiterals.size === 0) return null;
+
+  const body = fn.body.body;
+  const matched = body.filter(node => statements.has(node));
+  const invalid = () => new Error(`${label}: local-loop turn gate shape changed; installer needs update`);
+  if (reasons.size !== reasonLiterals.size || !reasons.has('gate-off')
+      || matched.length !== statements.size || matched.some(node => node.type !== 'IfStatement')) {
+    throw invalid();
+  }
+
+  const first = matched[0];
+  const last = matched.at(-1);
+  const declaration = `const ${BYOK_INFERENCE}=${INFERENCE_ROUTED};`;
+  const guard = `${declaration}${GATES_MARKER}if(!${BYOK_INFERENCE}){`;
+  const start = first.start;
+  if (first === last && source.startsWith(guard, start - declaration.length - GATES_MARKER.length)) {
+    return { current: true };
+  }
+
+  const range = body.slice(body.indexOf(first), body.indexOf(last) + 1);
+  const bindings = new Set();
+  for (const node of range) {
+    if (statements.has(node)) continue;
+    if (node.type !== 'VariableDeclaration' || node.kind === 'var') throw invalid();
+    for (const { id } of node.declarations) {
+      if (id.type !== 'Identifier') throw invalid();
+      bindings.add(id.name);
+    }
+  }
+  for (const node of body.slice(body.indexOf(last) + 1)) {
+    walk.simple(node, { Identifier(id) { if (bindings.has(id.name)) throw invalid(); } });
+  }
+  return { start, end: last.end, text: `${guard}${source.slice(start, last.end)}}` };
 }
 
-/** 文件是否包含 turn 路由代码 (内容指纹 + 目标字面量) */
+function isUnsupportedTest(node) {
+  if (node.type !== 'BinaryExpression' || !['!==', '==='].includes(node.operator)) return false;
+  const isUndefined = operand => (operand.type === 'Identifier' && operand.name === 'undefined')
+    || (operand.type === 'UnaryExpression' && operand.operator === 'void' && operand.argument.value === 0);
+  return [node.left, node.right].some(operand => operand.type === 'Identifier' && operand.name !== 'undefined')
+    && [node.left, node.right].some(isUndefined);
+}
+
+function scan(source, label) {
+  const ast = parseBundle(source, label);
+  const slice = node => source.slice(node.start, node.end);
+  const edits = [];
+  const eligible = [];
+  const startup = [];
+  const gateNames = new Set();
+  let startupLogFound = false;
+
+  walk.ancestor(ast, {
+    VariableDeclarator(node) {
+      if (node.id.type === 'Identifier' && node.init?.value === LOOP_GATE) gateNames.add(node.id.name);
+    },
+    Literal(node) {
+      if (typeof node.value === 'string' && node.value.startsWith(STARTUP_LOG)) startupLogFound = true;
+    },
+    CallExpression(node) {
+      if (node.callee.type !== 'MemberExpression' || keyName(node.callee.property) !== 'catch') return;
+      if (!node.arguments.some(arg => slice(arg).includes(STARTUP_LOG))) return;
+      startup.push(unwrap(unwrap(node.callee.object)?.callee));
+    },
+    ObjectExpression(node, _state, ancestors) {
+      if (isEligibleRoute(node)) eligible.push({ node, ancestors: [...ancestors] });
+    },
+  });
+
+  const guardedFunctions = new Map();
+  for (const { node, ancestors } of eligible) {
+    const fn = ancestors.findLast(isFunction);
+    if (!guardedFunctions.has(fn)) {
+      const gates = scanGateSection(fn, source, label);
+      guardedFunctions.set(fn, gates);
+      if (gates && !gates.current) edits.push(gates);
+    }
+    const inference = guardedFunctions.get(fn) ? BYOK_INFERENCE : `(${INFERENCE_ROUTED})`;
+    const legacyOnly = `!${inference}&&${CONNECT_ROUTED}`;
+
+    // Rev1 put the RunSSE conditional around the eligible object alone.
+    let route = node;
+    let eligibleGuarded = false;
+    const parent = ancestors.at(-2);
+    const wrapper = ancestors.at(-3);
+    if (parent?.type === 'ConditionalExpression' && parent.alternate === node && wrapper?.type === 'ParenthesizedExpression'
+      && slice(parent.consequent) === CONNECT_ROUTE) {
+      if (source.startsWith(`(/*${TURN_ROUTE_MARKER}*/`, wrapper.start) && slice(parent.test) === CONNECT_ROUTED) route = wrapper;
+      if (source.startsWith(`(${ELIGIBLE_MARKER}`, wrapper.start) && slice(parent.test) === legacyOnly) {
+        route = wrapper;
+        eligibleGuarded = true;
+      }
+    }
+    if (!eligibleGuarded) {
+      if (route === node && (source.startsWith(`(/*${TURN_ROUTE_MARKER}*/`, wrapper?.start)
+          || source.startsWith(`(${ELIGIBLE_MARKER}`, wrapper?.start))) {
+        throw new Error(`${label}: existing turn route guard has an unrecognized shape`);
+      }
+      edits.push({ start: route.start, end: route.end, text: `(${ELIGIBLE_MARKER}${legacyOnly}?${CONNECT_ROUTE}:${slice(node)})` });
+    }
+
+    const branch = ancestors[ancestors.indexOf(route) - 1];
+    if (branch?.type === 'ConditionalExpression' && isUnsupportedTest(branch.test)
+        && route === (branch.test.operator === '!==' ? branch.alternate : branch.consequent)) {
+      const unsupported = branch.test.operator === '!==' ? branch.consequent : branch.alternate;
+      if (unwrap(unsupported).type !== 'CallExpression'
+          && !slice(unsupported).startsWith(`(${UNSUPPORTED_MARKER}${inference}?${CONNECT_ROUTE}:`)) {
+        throw new Error(`${label}: managed-local unsupported route has an unrecognized shape`);
+      }
+      if (unwrap(unsupported).type === 'CallExpression') {
+        edits.push({ start: unsupported.start, end: unsupported.end,
+          text: `(${UNSUPPORTED_MARKER}${inference}?${CONNECT_ROUTE}:${slice(unsupported)})` });
+      }
+    }
+    else if (guardedFunctions.get(fn) && branch?.type !== 'ReturnStatement') {
+      throw new Error(`${label}: managed-local eligible route has an unrecognized shape`);
+    }
+  }
+
+  if (startupLogFound || startup.length > 0) {
+    const loader = startup[0];
+    const loaderGuard = 'globalThis.__byokAgentHostUrlRewrite||globalThis.__byokRpcRouted';
+    const prefix = `(${STARTUP_MARKER}${loaderGuard}?true:`;
+    const current = loader?.body && slice(loader.body).startsWith(prefix);
+    const check = current ? unwrap(loader.body).alternate : unwrap(loader?.body);
+    const gate = check?.arguments?.[0];
+    if (startup.length !== 1 || loader?.type !== 'ArrowFunctionExpression' || !loader.async
+      || check?.type !== 'CallExpression' || check.callee.type !== 'MemberExpression'
+      || keyName(check.callee.property) !== 'checkFeatureGate' || check.arguments.length !== 1
+      || !(gate.value === LOOP_GATE || (gate.type === 'Identifier' && gateNames.has(gate.name)))) {
+      throw new Error(`${label}: local-loop startup gate check has an unrecognized shape`);
+    }
+    if (!current) edits.push({ start: loader.body.start, end: loader.body.end, text: `${prefix}${slice(loader.body)})` });
+  }
+
+  return { edits, eligible: eligible.length };
+}
+
 export function hasTurnRouter(source) {
   return ROUTER_FINGERPRINTS.some(f => source.includes(f)) && /(['"])managed-local\1/.test(source);
 }
 
-/** 可能承载 eligible 分支的文件 (chunk 里不一定带 logger 名, 以字面量预筛) */
 export function mayContainTurnRoute(source) {
-  return /(['"])managed-local\1/.test(source) && /(['"])eligible\1/.test(source);
+  return source.includes(STARTUP_LOG) || (/(['"])managed-local\1/.test(source) && /(['"])eligible\1/.test(source));
 }
 
 export function isTurnRouteGuarded(source, label = 'Agent Host bundle') {
-  if (!mayContainTurnRoute(source)) return true;
-  return scanTurnRoutes(source, label).unguarded.length === 0;
+  return !mayContainTurnRoute(source) || scan(source, label).edits.length === 0;
 }
 
-/**
- * @returns {{ source: string, changed: number, guarded: number }}
- */
 export function guardTurnRoute(source, label = 'Agent Host bundle') {
   if (!mayContainTurnRoute(source)) return { source, changed: 0, guarded: 0 };
-  const { unguarded, guarded } = scanTurnRoutes(source, label);
-  if (unguarded.length === 0) return { source, changed: 0, guarded };
-
+  const { edits, eligible } = scan(source, label);
   let out = source;
-  for (const node of [...unguarded].sort((a, b) => b.start - a.start)) {
-    const original = source.slice(node.start, node.end);
-    const replacement = `(/*${TURN_ROUTE_MARKER}*/globalThis.__byokRpcRouted&&globalThis.__byokRpcRouted(${JSON.stringify(ROUTED_PATH)})?${CONNECT_ROUTE}:${original})`;
-    out = out.slice(0, node.start) + replacement + out.slice(node.end);
+  let nextStart = source.length;
+  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+    if (edit.end > nextStart) throw new Error(`${label}: overlapping turn route guard edits`);
+    out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
+    nextStart = edit.start;
   }
-  parseBundle(out, `${label} (turn route guarded)`);
-  const verify = scanTurnRoutes(out, label);
-  if (verify.unguarded.length !== 0) throw new Error(`${label}: turn route guard verification failed (${verify.unguarded.length} unguarded)`);
-  return { source: out, changed: unguarded.length, guarded: verify.guarded };
+  if (edits.length > 0 && !isTurnRouteGuarded(out, label)) throw new Error(`${label}: turn route guard verification failed`);
+  return { source: out, changed: edits.length, guarded: eligible };
 }
 
-/**
- * 跨文件校验: 带路由指纹的文件集合中至少要有一个 eligible 目标 (已守卫或可守卫)。
- * 指纹在而目标为零 = 版本改写了判定形态, 不能当作「无需补丁」静默跳过。
- * @param {Array<{ file: string, source: string }>} files
- */
 export function assertTurnRouteShape(files) {
-  const withFingerprint = files.filter(f => hasTurnRouter(f.source));
-  if (withFingerprint.length === 0) return { required: false };
-  const total = files
-    .filter(f => mayContainTurnRoute(f.source))
-    .reduce((n, f) => {
-      const r = scanTurnRoutes(f.source, f.file);
-      return n + r.unguarded.length + r.guarded;
-    }, 0);
-  if (total === 0) throw new Error('Agent Host turn router present but managed-local eligible route not found (shape changed; installer needs update)');
+  const required = files.some(f => hasTurnRouter(f.source));
+  if (!required) return { required: files.some(f => f.source.includes(STARTUP_LOG)) };
+  if (!files.some(f => mayContainTurnRoute(f.source) && scan(f.source, f.file).eligible > 0)) {
+    throw new Error('Agent Host turn router present but managed-local eligible route not found (shape changed; installer needs update)');
+  }
   return { required: true };
 }

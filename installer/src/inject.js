@@ -5,7 +5,7 @@ import * as acorn from 'acorn';
 import { createBackup, hasBackup } from './backup.js';
 import { prepareChecksumUpdate } from './checksum.js';
 import { findCursorPathsDetailed, formatDiagnostic } from './detect.js';
-import { getAgentHostGateTargets, prepareAgentHostGatePatch } from './patch-agent-host-gate.js';
+import { getAgentHostGateTargets } from './patch-agent-host-gate.js';
 import { getAgentHostBackupTargets, hasAgentHost, prepareAgentHostPatch } from './patch-agent-host.js';
 import { prepareAlwaysLocalRoutingPatch } from './patch-always-local.js';
 import { prepareWorkbenchPatch } from './patch-inject.js';
@@ -345,10 +345,6 @@ function prepareRoutingPatches(paths) {
     if (source === null) throw new Error(`Unsupported singleton HTTP/1.1 transport in ${singleton}`);
     addGroup('proxy-39', [[singleton, source]]);
   }
-
-  addGroup('agent-host-gate', workbenches.map(({ path, label }) =>
-    [path, prepareAgentHostGatePatch(current(path), label).source]));
-
 
   const backupTargets = new Set([...originals.keys(), paths.glassJs, paths.extensionHostJs, singleton, ...agentHostTargets]);
   const OWN_MARKERS = [

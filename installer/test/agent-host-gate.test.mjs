@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import vm from 'node:vm';
 import * as acorn from 'acorn';
 
 import {
@@ -27,6 +28,8 @@ import {
   prepareAgentHostGatePatch,
 } from '../src/patch-agent-host-gate.js';
 import { guardAgentHostTopology, hasAgentHostTopology, TOPOLOGY_MARKER } from '../src/agent-host-topology.js';
+import { buildHookPayload } from '../src/patch-inject.js';
+import { DEFAULT_ROUTES } from '../src/defaults.js';
 
 /** 模拟 3.23.12 压缩产物中的 enablement service 片段 */
 const FIXTURE_WITH_ANCHOR = '/*header*/'
@@ -230,7 +233,44 @@ test('both topology patches select the enablement service when both fields appea
   assert.equal(patchAgentHostGate(paths), 0);
 });
 
-test('optional: real 3.23.12 renderer bundle', { skip: process.env.BYOK_REAL_BUNDLE !== '1' }, () => {
+test('rev6 topology enables local windows and selects legacy remotely only under BYOK', () => {
+  for (const label of ['desktop', 'glass']) {
+    for (const remoteAuthority of ['', 'ssh-remote+test']) {
+      for (const byokMode of [1, 0, false, 'off']) {
+        const context = {
+          vscode: { context: { configuration: () => ({ remoteAuthority }) } },
+        };
+        const routes = { ...DEFAULT_ROUTES, byokMode };
+        vm.runInNewContext(buildHookPayload(true, label, routes, { routingOnly: true }), context);
+        const topology = context.__byokAgentHostTopology;
+        if (byokMode === 1) {
+          assert.equal(topology(false), !remoteAuthority);
+          assert.equal(topology(true), !remoteAuthority);
+        }
+        else {
+          assert.equal(topology(false), false);
+          assert.equal(topology(true), true);
+        }
+      }
+    }
+  }
+});
+
+test('recovers a guarded RHS from the legacy gate backup or uses true when backups are absent', (t) => {
+  const { dir, paths: { workbenchJs } } = makePaths(FIXTURE_WITH_ANCHOR, null);
+  t.after(() => cleanup(dir));
+  const guarded = guardAgentHostTopology(FIXTURE_WITH_ANCHOR, 'desktop').source;
+  const forced = prepareAgentHostGatePatch(guarded, 'desktop').source;
+  const fallback = guardAgentHostTopology(forced, 'desktop', workbenchJs);
+  assert.match(fallback.source, /__byokAgentHostTopology\(true\):true\),t\.info/);
+  assert.doesNotMatch(fallback.source, /BYOK-AGENT-HOST-GATE-OFF/);
+  assert.doesNotThrow(() => acorn.parse(fallback.source, { ecmaVersion: 'latest' }));
+
+  writeFileSync(workbenchJs + '.backup-byok-agent-host-gate-2026-12-01T02-10-43', guarded);
+  assert.equal(guardAgentHostTopology(forced, 'desktop', workbenchJs).source, guarded);
+});
+
+test('optional: legacy gate patch on a real renderer bundle', { skip: process.env.BYOK_REAL_BUNDLE !== '1' }, () => {
   const real = process.env.BYOK_REAL_BUNDLE_PATH
     || '/Applications/Cursor.app/Contents/Resources/app/out/vs/workbench/workbench.desktop.main.js';
   if (!existsSync(real)) return;
@@ -246,8 +286,7 @@ test('optional: real 3.23.12 renderer bundle', { skip: process.env.BYOK_REAL_BUN
     const changed = patchAgentHostGate(paths);
     assert.equal(changed, 1);
     const out = readFileSync(paths.workbenchJs, 'utf-8');
-    assert.ok(out.includes('this._agentHostEnabled=false'));
-    assert.ok(out.includes(AGENT_HOST_GATE_MARKER));
+    assert.ok(isAgentHostGatePatched(out));
   }
   finally { cleanup(dir); }
 });

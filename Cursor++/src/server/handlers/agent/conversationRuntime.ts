@@ -4,14 +4,14 @@ import type { BreakdownCategory } from './contextBreakdown'
 import type { EditStreamDiagnostics } from './editStreamDiagnostics'
 import type { ParsedRunRequest } from './protocol'
 import type { AgentSession } from './session'
-import type { TaskLaunchContext } from './toolRuntime'
+import type { ReadOnlyExecLaunchEntry, TaskLaunchContext } from './toolRuntime'
 import type { ToolCallInfo } from './tools'
 import { ConnectError } from '@connectrpc/connect'
 import { normalizeUsage } from '../../../shared/usageTypes'
 import { clearDraftCheckpoint, persistConversationCheckpoint } from '../../database/checkpoints'
 import { SimulatedMsgReason } from '../../gen/agent_v1_pb'
 import { ErrorDetails_Error } from '../../gen/aiserver_v1_shared_pb'
-import { logger } from '../../logger'
+import { isDebugLoggingEnabled, logger } from '../../logger'
 import { recordUsage } from '../../stats/usageStore'
 import { makeByokConnectError, makeProviderError, makeToolError } from '../errors'
 import { resolveProviderRuntime } from '../llm'
@@ -26,11 +26,11 @@ import { contextualizeDynamicMetaTools, partitionCursorBuiltinTools, shouldEnabl
 import { editNewlineStats, editToolTargetStats } from './editStreamDiagnostics'
 import { EditDeltaExtractor, normalizeDetectedEditPath } from './editStreamExtractor'
 import { flushMessageBlobs, hydrateHistoryEntries, isSummaryBlobMessage, materializeHistoryEntries, rebuildConversationHistory, repairHistoryEntries, sendAndCacheBlob, writeCompactionBlobs } from './historyManager'
-import { buildMessages, workspaceUris } from './protocol'
+import { buildMessages, buildTurnDynamicContext, workspaceUris } from './protocol'
 import { checkpoint, editToolCallStreamDelta, heartbeat, kvMessage, partialToolCall, summaryCompleted, summaryStarted, translateStream, userMessageAppended } from './stream'
 import { contextualizeSubagentTools } from './subagentCatalog'
 import { generateModelSummary } from './summaryRequest'
-import { finalizeTaskResult, launchTaskTool, runToolCall } from './toolRuntime'
+import { finalizeReadOnlyExecEntry, finalizeTaskResult, isParallelReadOnlyToolCall, launchReadOnlyExecTool, launchTaskTool, runToolCall } from './toolRuntime'
 import { resolveExecutionToolName } from './tools'
 import { restoreBlobMessageToLLMMessage } from './transcript'
 import { ActiveTurnTracker, createCurrentTurnUserMessageBlob, readTurnBaseline } from './turnTracker'
@@ -569,6 +569,7 @@ export async function* handleConversationRun(
     yield cacheAndBuildKvBlob(++blobCounter, blob)
   }
 
+  const turnDynamicContext = buildTurnDynamicContext(parsed)
   const rebuiltHistory = yield* rebuildConversationHistory({
     historyBlobIds: parsed.historyBlobIds,
     prependUserMessages: parsed.prependUserMessages,
@@ -577,6 +578,7 @@ export async function* handleConversationRun(
     currentUserMessage,
     systemContent,
     preambleUserContent,
+    turnDynamicContext,
     sendSystemScaffoldBlob,
     sendOrderedBlob,
   })
@@ -586,7 +588,7 @@ export async function* handleConversationRun(
     yield* sendOrderedBlob({ role: 'user', content: text })
   }
 
-  yield* sendOrderedBlob({ role: 'user', content: currentUserContentRaw })
+  yield* sendOrderedBlob({ role: 'user', content: rebuiltHistory.currentUserContent })
   let nextBlobbedMessageIndex = messages.length
 
   const userPreview = parsed.isExecutePlan && parsed.executePlanContent
@@ -762,32 +764,36 @@ export async function* handleConversationRun(
                 editPathSent.add(event.id)
                 const normalizedPath = normalizeDetectedEditPath(extractor.detectedPath)
                 frames.push(partialToolCall(event.id, 'editToolCall', mcid, { path: normalizedPath }))
-                logger.debug({ callId: event.id, path: normalizedPath, rawPath: extractor.detectedPath, mcid }, '[EDIT_T] 2.partialToolCall{path}')
-                const streamDiag = editStreamDiagnostics.get(event.id)
-                logger.debug({
-                  callId: event.id,
-                  tool: current.name,
-                  path: normalizedPath,
-                  rawPath: extractor.detectedPath,
-                  streamedBeforePath: streamDiag
-                    ? {
-                        deltaCount: streamDiag.deltaCount,
-                        streamContent: editNewlineStats(streamDiag.streamContent),
-                      }
-                    : undefined,
-                  currentDelta: editNewlineStats(event.input),
-                  accumulatedInput: editNewlineStats(accumulatedInput),
-                  mcid,
-                }, '[EDIT_NL] edit path detected during stream')
+                if (isDebugLoggingEnabled()) {
+                  logger.debug({ callId: event.id, path: normalizedPath, rawPath: extractor.detectedPath, mcid }, '[EDIT_T] 2.partialToolCall{path}')
+                  const streamDiag = editStreamDiagnostics.get(event.id)
+                  logger.debug({
+                    callId: event.id,
+                    tool: current.name,
+                    path: normalizedPath,
+                    rawPath: extractor.detectedPath,
+                    streamedBeforePath: streamDiag
+                      ? {
+                          deltaCount: streamDiag.deltaCount,
+                          streamContent: editNewlineStats(streamDiag.streamContent),
+                        }
+                      : undefined,
+                    currentDelta: editNewlineStats(event.input),
+                    accumulatedInput: editNewlineStats(accumulatedInput),
+                    mcid,
+                  }, '[EDIT_NL] edit path detected during stream')
+                }
               }
               if (content) {
-                const streamDiag = editStreamDiagnostics.get(event.id)
-                if (streamDiag) {
-                  streamDiag.deltaCount++
-                  streamDiag.streamContent += content
+                if (isDebugLoggingEnabled()) {
+                  const streamDiag = editStreamDiagnostics.get(event.id)
+                  if (streamDiag) {
+                    streamDiag.deltaCount++
+                    streamDiag.streamContent += content
+                  }
+                  logger.debug({ callId: event.id, contentLen: content.length, hasPath: editPathSent.has(event.id), mcid }, '[EDIT_T] 3.editToolCallDelta')
                 }
                 frames.push(editToolCallStreamDelta(event.id, content, mcid))
-                logger.debug({ callId: event.id, contentLen: content.length, hasPath: editPathSent.has(event.id), mcid }, '[EDIT_T] 3.editToolCallDelta')
               }
               if (frames.length > 0)
                 return frames.length === 1 ? frames[0] : frames
@@ -809,12 +815,7 @@ export async function* handleConversationRun(
               catch {
                 // 参数不是合法 JSON —— 保持空对象，后续按缺参数处理
               }
-              if (EDIT_TOOL_NAMES.has(current.name)) {
-                // 同一个 streamContent 只统计一次。原先 stats / mixed /
-                // maxConsecutiveBlankLines 各调一次 editNewlineStats，而它内部要
-                // 跑两遍 replace、一遍 split、一遍 match —— 对一份 40KB 的
-                // 文件内容就是四倍的无谓开销，且每次都发生在 edit 工具调用的
-                // 收尾路径上。debug 级别不开启时对象字面量仍会被构造，省不掉。
+              if (EDIT_TOOL_NAMES.has(current.name) && isDebugLoggingEnabled()) {
                 const streamedStats = streamDiag ? editNewlineStats(streamDiag.streamContent) : undefined
                 logger.debug({
                   callId: event.id,
@@ -983,8 +984,78 @@ export async function* handleConversationRun(
       if (taskLaunches.length > 1)
         logger.info({ count: taskLaunches.length, callIds: taskLaunches.map(t => t.tc.callId) }, '[AGENT] task tools launched concurrently')
 
-      // ── Phase 2: 串行执行非 Task 工具（edit, shell, glob 等） ──
-      for (const tc of nonTaskCalls) {
+      // ── Phase 2: 执行非 Task 工具（连续只读 exec 工具并发，有副作用/交互工具保持串行顺序） ──
+      let nonTaskIdx = 0
+      while (nonTaskIdx < nonTaskCalls.length) {
+        if (session && isParallelReadOnlyToolCall(nonTaskCalls[nonTaskIdx], parsed.mcpTools, parsed.cursorDynamicTools)) {
+          let batchEnd = nonTaskIdx + 1
+          while (
+            batchEnd < nonTaskCalls.length
+            && isParallelReadOnlyToolCall(nonTaskCalls[batchEnd], parsed.mcpTools, parsed.cursorDynamicTools)
+          ) {
+            batchEnd++
+          }
+
+          if (batchEnd - nonTaskIdx >= 2) {
+            const batch = nonTaskCalls.slice(nonTaskIdx, batchEnd)
+            logger.info({
+              round,
+              count: batch.length,
+              tools: batch.map(t => t.name),
+            }, '[AGENT] read-only tools launched concurrently')
+
+            const launchedEntries: ReadOnlyExecLaunchEntry[] = []
+            const pendingExecIndices: number[] = []
+            for (const tc of batch) {
+              const entry = yield* launchReadOnlyExecTool({
+                toolCall: tc,
+                availableMcpTools: parsed.mcpTools,
+                conversationId: parsed.conversationId,
+                currentModelId: parsed.modelId,
+                round,
+                allocateExecMessageId: () => ++blobCounter,
+                cursorDynamicTools: parsed.cursorDynamicTools,
+              })
+              if (entry.kind === 'exec')
+                pendingExecIndices.push(launchedEntries.length)
+              launchedEntries.push(entry)
+            }
+
+            const execResultsByEntryIdx = new Map<number, Record<string, unknown> | null>()
+            if (pendingExecIndices.length > 0) {
+              const resultPromises = pendingExecIndices.map((entryIdx) => {
+                const entry = launchedEntries[entryIdx] as Extract<ReadOnlyExecLaunchEntry, { kind: 'exec' }>
+                return awaitExecResultAndClose(session, entry.execMessageId)
+              })
+              const resolvedResults = yield* waitForPromiseWithHeartbeat(Promise.all(resultPromises))
+              throwIfSessionCancelled(session)
+              for (let i = 0; i < pendingExecIndices.length; i++)
+                execResultsByEntryIdx.set(pendingExecIndices[i], resolvedResults[i])
+            }
+
+            for (let i = 0; i < launchedEntries.length; i++) {
+              const frame = finalizeReadOnlyExecEntry({
+                entry: launchedEntries[i],
+                execResult: execResultsByEntryIdx.get(i) ?? null,
+                roundContext,
+                messages,
+                imageCollector: roundImageBlocks,
+                readContext,
+              })
+              const completedToolCall = extractCompletedToolCall(frame)
+              if (activeTurn && completedToolCall) {
+                const toolBlob = activeTurn.addCompletedToolCall(completedToolCall)
+                yield cacheAndBuildKvBlob(++blobCounter, toolBlob)
+              }
+              yield frame
+            }
+
+            nonTaskIdx = batchEnd
+            continue
+          }
+        }
+
+        const tc = nonTaskCalls[nonTaskIdx++]
         const toolFrames = runToolCall({
           toolCall: tc,
           availableMcpTools: parsed.mcpTools,

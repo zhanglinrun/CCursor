@@ -12,8 +12,8 @@
  *       立刻触发 `ConnectError: [internal] Protocol error (ERR_HTTP2_ERROR, errno: -505)`。
  *
  * 改写：
- *   1. `isHttp2Disabled()`：当同进程路由表接管 `/agent.v1.AgentService/RunSSE`（BYOK 开启）时
- *      直接返回 `true`，走 HTTP/1.1 (`RunSSE` + `BidiAppend`)；BYOK 关闭时落回原逻辑，
+ *   1. `isHttp2Disabled()`：当同进程路由表接管 RunSSE 或 RunInferenceSSE 时
+ *      直接返回 `true`，走 HTTP/1.1；BYOK 关闭时落回原逻辑，
  *      不修改用户设置，不破坏官方 HTTP/2。
  *   2. `setupEventListeners()`：订阅同进程路由表暴露的 `__byokOnRouteChange`，
  *      在运行时热切换 BYOK ON/OFF 时主动触发 `this.setup("protocol_settings")` 重建 transport，
@@ -24,6 +24,9 @@ export const HTTP1_GUARD_MARKER = '/*BYOK-HTTP1-GUARD*/';
 export const HTTP1_REBUILD_MARKER = '/*BYOK-HTTP1-REBUILD*/';
 
 const ROUTED_PATH = '/agent.v1.AgentService/RunSSE';
+const INFERENCE_PATH = '/aiserver.v1.InferenceService/RunInferenceSSE';
+const LEGACY_GUARD = `${HTTP1_GUARD_MARKER}if(globalThis.__byokRpcRouted&&globalThis.__byokRpcRouted("${ROUTED_PATH}"))return!0;`;
+const GUARD = `${HTTP1_GUARD_MARKER}if(globalThis.__byokRpcRouted&&(globalThis.__byokRpcRouted("${ROUTED_PATH}")||globalThis.__byokRpcRouted("${INFERENCE_PATH}")))return!0;`;
 const IS_HTTP2_RE = /isHttp2Disabled\s*\(\s*\)\s*\{\s*return[^\S\r\n\u2028\u2029]+this\.httpProtocolFallback\.isDisabled\s*\(\s*(['"])http2\1\s*\)/;
 const REBUILD_RE = /this\.disposables\.push\s*\(\s*this\.host\.onDidChangeHttpProtocolSettings\s*\(/;
 
@@ -33,6 +36,7 @@ export function hasHttp1GuardAnchor(source) {
 
 export function isHttp1GuardPatched(source) {
   if (typeof source !== 'string') return false;
+  if (source.includes(LEGACY_GUARD)) return false;
   if (hasHttp1GuardAnchor(source) && !source.includes(HTTP1_GUARD_MARKER)) return false;
   if (REBUILD_RE.test(source) && !source.includes(HTTP1_REBUILD_MARKER)) return false;
   return true;
@@ -46,16 +50,13 @@ export function isHttp1GuardPatched(source) {
  */
 export function guardAgentHttp1(source) {
   if (typeof source !== 'string') return { source, changed: false };
-  let out = source;
-  let changed = false;
+  let out = source.replaceAll(LEGACY_GUARD, GUARD);
 
   const http2Match = !out.includes(HTTP1_GUARD_MARKER) ? IS_HTTP2_RE.exec(out) : null;
   if (http2Match) {
     const braceOffset = http2Match[0].indexOf('{');
     const insertAt = http2Match.index + braceOffset + 1;
-    const guard = `${HTTP1_GUARD_MARKER}if(globalThis.__byokRpcRouted&&globalThis.__byokRpcRouted(${JSON.stringify(ROUTED_PATH)}))return!0;`;
-    out = out.slice(0, insertAt) + guard + out.slice(insertAt);
-    changed = true;
+    out = out.slice(0, insertAt) + GUARD + out.slice(insertAt);
   }
 
   const rebuildMatch = !out.includes(HTTP1_REBUILD_MARKER) ? REBUILD_RE.exec(out) : null;
@@ -63,8 +64,7 @@ export function guardAgentHttp1(source) {
     const idx = rebuildMatch.index;
     const hook = `${HTTP1_REBUILD_MARKER}globalThis.__byokOnRouteChange&&this.disposables.push({dispose:globalThis.__byokOnRouteChange((()=>{this.cursorCreds&&this.setup("protocol_settings").catch((()=>{}))}))}),`;
     out = out.slice(0, idx) + hook + out.slice(idx);
-    changed = true;
   }
 
-  return { source: out, changed };
+  return { source: out, changed: out !== source };
 }

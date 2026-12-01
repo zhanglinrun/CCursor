@@ -40,6 +40,7 @@ import {
   AvailableModelsResponse_ModelPickerDisplayConfigurationSchema,
   AvailableModelsResponseSchema,
 } from '../../gen/aiserver_v1_pb'
+import { performWebFetch, performWebSearch } from '../../handlers/agent/web'
 import { buildByokAvailableModels } from '../../handlers/models/byokModelBuilder'
 import { logger } from '../../logger'
 
@@ -120,6 +121,38 @@ export default (router: ConnectRouter) => {
     }),
     cppEditHistoryStatus: async () => ({ on: true, onlyIfExplicit: true }),
     availableDocs: async () => ({ docs: [] }),
+
+    runWebSearch: async ({ searchTerm }) => {
+      const results = await performWebSearch(searchTerm)
+      return {
+        documents: results.map(({ url, title, chunk }) => ({ url, title, text: chunk })),
+        answer: results.map(({ title, chunk }) => `${title}\n${chunk}`).join('\n\n'),
+      }
+    },
+    runWebFetch: async ({ url }) => {
+      try {
+        const { markdown } = await performWebFetch(url)
+        return { result: { case: 'success', value: { content: markdown } } }
+      }
+      catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        return {
+          result: {
+            case: 'error',
+            value: { error: message, isTimeout: /timed?\s*out/i.test(message) || (error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name)) },
+          },
+        }
+      }
+    },
+    runGenerateImage: async () => ({
+      result: {
+        case: 'error',
+        value: {
+          error: 'Image generation is not configured for this BYOK provider.',
+          modelRestricted: true,
+        },
+      },
+    }),
 
     // ── KnowledgeBase (设置页 "User Rules") ──
     // 官方服务端把 items 存在用户账户云端,BYOK 用本地 knowledge-base.json 替代。

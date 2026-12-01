@@ -36,6 +36,7 @@ import BackgroundComposerService from './core/BackgroundComposerService'
 
 import BidiService from './core/BidiService'
 import ChatService from './core/ChatService'
+import InferenceService from './core/InferenceService'
 import ReplayChatService from './core/ReplayChatService'
 
 import HealthService from './infra/HealthService'
@@ -68,6 +69,7 @@ export default (router: ConnectRouter) => {
   AgentService(router)
   BackgroundComposerService(router)
   BidiService(router)
+  InferenceService(router)
   ReplayChatService(router)
 
   // completion

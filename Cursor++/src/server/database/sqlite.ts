@@ -289,6 +289,8 @@ async function initializeSchema(database: AsyncDatabase): Promise<void> {
   await database.exec('PRAGMA synchronous = NORMAL')
   await database.exec('PRAGMA foreign_keys = ON')
   await database.exec('PRAGMA busy_timeout = 5000')
+  await database.exec('PRAGMA cache_size = -16000')
+  await database.exec('PRAGMA temp_store = MEMORY')
 
   await database.exec(`
     CREATE TABLE IF NOT EXISTS agent_blobs (

@@ -35,7 +35,7 @@ globalThis.Platform = Platform;
 globalThis.TransportHandler = TransportHandler;
 `;
 
-test('guardAgentHttp1 forces HTTP/1.1 only while BYOK routes RunSSE and triggers live rebuild on toggle', async () => {
+test('guardAgentHttp1 forces HTTP/1.1 while BYOK routes either agent RPC and triggers a live rebuild', async () => {
   assert.equal(hasHttp1GuardAnchor(SAMPLE_BUNDLE), true);
   assert.equal(isHttp1GuardPatched(SAMPLE_BUNDLE), false);
 
@@ -50,10 +50,10 @@ test('guardAgentHttp1 forces HTTP/1.1 only while BYOK routes RunSSE and triggers
   assert.equal(second.changed, false);
   assert.equal(second.source, first.source);
 
-  let byokOn = true;
+  let routedPath = '/agent.v1.AgentService/RunSSE';
   const listeners = new Set();
   const sandbox = {
-    __byokRpcRouted: path => byokOn && path === '/agent.v1.AgentService/RunSSE',
+    __byokRpcRouted: path => path === routedPath,
     __byokOnRouteChange: fn => {
       listeners.add(fn);
       return () => listeners.delete(fn);
@@ -65,7 +65,10 @@ test('guardAgentHttp1 forces HTTP/1.1 only while BYOK routes RunSSE and triggers
   const platform = new sandbox.Platform({ isDisabled: () => false }, false);
   assert.equal(platform.isHttp2Disabled(), true, 'BYOK ON must force HTTP/1.1 even when user did not disable HTTP/2');
 
-  byokOn = false;
+  routedPath = '/aiserver.v1.InferenceService/RunInferenceSSE';
+  assert.equal(platform.isHttp2Disabled(), true);
+
+  routedPath = undefined;
   assert.equal(platform.isHttp2Disabled(), false, 'BYOK OFF must preserve native Cursor HTTP/2');
 
   const platformUserDisabled = new sandbox.Platform({ isDisabled: () => false }, true);
@@ -83,6 +86,15 @@ test('guardAgentHttp1 forces HTTP/1.1 only while BYOK routes RunSSE and triggers
 
   handler.dispose();
   assert.equal(listeners.size, 0, 'dispose must unsubscribe route change listener');
+});
+
+test('upgrades the old RunSSE-only HTTP/1.1 guard', () => {
+  const old = SAMPLE_BUNDLE.replace('isHttp2Disabled(){return', `isHttp2Disabled(){${HTTP1_GUARD_MARKER}if(globalThis.__byokRpcRouted&&globalThis.__byokRpcRouted("/agent.v1.AgentService/RunSSE"))return!0;return`);
+  assert.equal(isHttp1GuardPatched(old), false);
+  const upgraded = guardAgentHttp1(old);
+  assert.ok(upgraded.source.includes('RunInferenceSSE'));
+  assert.equal(isHttp1GuardPatched(upgraded.source), true);
+  assert.equal(guardAgentHttp1(upgraded.source).changed, false);
 });
 
 test('guardAgentHttp1 leaves bundles without anchor untouched', () => {

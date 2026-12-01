@@ -17,7 +17,7 @@ import type { LLMMessage } from '../llm/types'
 import type { AgentSession } from './session'
 import type { ParsedPatch } from './toolkit/definitions/ApplyPatch'
 import type { EditPlan } from './toolkit/editPlans'
-import { logger } from '../../logger'
+import { isDebugLoggingEnabled, logger } from '../../logger'
 import {
   execMessage,
   heartbeat,
@@ -340,15 +340,17 @@ export async function* finalizeEditToolCall(params: {
   yield heartbeat()
 
   const readOutcome = extractReadOutcome(readFrame)
-  logger.debug({
-    tool: params.toolName,
-    callId,
-    path,
-    planKind: plan.kind,
-    readCase: readOutcome.case,
-    read: readOutcome.case === 'success' ? newlineStats(readOutcome.content) : { message: readOutcome.message },
-    plan: planNewlineStats(plan),
-  }, '[EDIT_NL] readResult newline diagnostics')
+  if (isDebugLoggingEnabled()) {
+    logger.debug({
+      tool: params.toolName,
+      callId,
+      path,
+      planKind: plan.kind,
+      readCase: readOutcome.case,
+      read: readOutcome.case === 'success' ? newlineStats(readOutcome.content) : { message: readOutcome.message },
+      plan: planNewlineStats(plan),
+    }, '[EDIT_NL] readResult newline diagnostics')
+  }
 
   let applied: { beforeContent: string, fileText: string, streamContent: string, message: string }
   try {
@@ -365,20 +367,23 @@ export async function* finalizeEditToolCall(params: {
     return
   }
 
-  logger.debug({
-    tool: params.toolName,
-    callId,
-    path,
-    planKind: plan.kind,
-    beforeContent: newlineStats(applied.beforeContent),
-    fileText: newlineStats(applied.fileText),
-    streamContent: newlineStats(applied.streamContent),
-    suspicious: {
-      fileTextHasCrCrLf: /\r\r\n/.test(applied.fileText),
-      fileTextMixedLineEndings: newlineStats(applied.fileText).mixed,
-      fileTextHasLargeBlankRun: newlineStats(applied.fileText).maxConsecutiveBlankLines >= 3,
-    },
-  }, '[EDIT_NL] writeArgs newline diagnostics')
+  if (isDebugLoggingEnabled()) {
+    const fileTextStats = newlineStats(applied.fileText)
+    logger.debug({
+      tool: params.toolName,
+      callId,
+      path,
+      planKind: plan.kind,
+      beforeContent: newlineStats(applied.beforeContent),
+      fileText: fileTextStats,
+      streamContent: newlineStats(applied.streamContent),
+      suspicious: {
+        fileTextHasCrCrLf: /\r\r\n/.test(applied.fileText),
+        fileTextMixedLineEndings: fileTextStats.mixed,
+        fileTextHasLargeBlankRun: fileTextStats.maxConsecutiveBlankLines >= 3,
+      },
+    }, '[EDIT_NL] writeArgs newline diagnostics')
+  }
 
   const clientFileText = normalizeTextForCursorWrite(applied.fileText)
   const writeExecMsgId = params.allocateExecMessageId()

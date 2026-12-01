@@ -15,7 +15,7 @@
  *   (扩展过滤器 cursorAgentHostEnabled), turn 回到本地 legacy 链路。
  *
  * 改写: 把赋值右侧交给 hook payload 的 __byokAgentHostTopology 决定 (见 patch-inject.js),
- * 仅「远端窗口 + BYOK 开」时返回 false; 本地窗口与 BYOK 关闭时原值不变。
+ * BYOK 开启时，本地启用 Agent Host，远端使用 legacy；BYOK 关闭时保留原值。
  *
  *   this._agentHostEnabled=RHS
  *   ⇒ this._agentHostEnabled=(globalThis.__byokAgentHostTopology?globalThis.__byokAgentHostTopology(RHS):RHS)
@@ -28,8 +28,11 @@
  * 不做整文件 parse (workbench 40MB+, 单次 10s 以上), 改写后对替换区域局部重新解析校验。
  */
 import * as acorn from 'acorn';
+import { readFileSync } from 'fs';
+import { findBackup } from './backup.js';
 
 export const TOPOLOGY_MARKER = '__byokAgentHostTopology';
+export const AGENT_HOST_GATE_MARKER = '/*BYOK-AGENT-HOST-GATE-OFF*/';
 const ASSIGN_NEEDLES = ['this._agentHostEnabled=', 'this._topologyEnabled='];
 export const SERVICE_ANCHOR = '[CursorAgentHostEnablementService]';
 
@@ -98,21 +101,47 @@ export function locateTopologyRhs(source, label) {
   const { start } = found;
   // preserveParens: true 保留外层括号，避免 `this._topologyEnabled=(a||b),log()` 截断闭括号留下孤立 `)`
   const node = parseExpressionAt(source, start, label, true);
-  const rhs = source.slice(start, node.end);
+  const forcedOff = source.startsWith(`false${AGENT_HOST_GATE_MARKER}`, start);
+  const end = node.end + (forcedOff ? AGENT_HOST_GATE_MARKER.length : 0);
+  const rhs = source.slice(start, end);
   // 压缩产物里 RHS 是几个局部变量的布尔组合; 过长或跨行说明定位偏了, 宁可不改
-  if (!rhs || rhs.length > 200 || rhs.includes('\n')) {
+  if (!rhs || rhs.length > (isAgentHostTopologyGuarded(source) ? 512 : 200) || rhs.includes('\n')) {
     throw new Error(`${label}: agent host topology RHS looks wrong ("${rhs.slice(0, 60)}")`);
   }
-  return { start, end: node.end, rhs };
+  return { start, end, rhs };
+}
+
+function recoverTopologyRhs(file, source, start, end, label) {
+  if (!file) return;
+  for (const tag of ['inject', 'agent-host-gate']) {
+    const backup = findBackup(file, tag);
+    if (!backup) continue;
+    try {
+      const original = readFileSync(backup, 'utf8');
+      const rhs = locateTopologyRhs(original, label);
+      const before = source.slice(start - Math.min(start, rhs.start, 48), start);
+      if (original.slice(rhs.start - before.length, rhs.start) !== before
+          || original.slice(rhs.end, rhs.end + 48) !== source.slice(end, end + 48)) continue;
+      if (tag === 'agent-host-gate' ? !isAgentHostTopologyGuarded(original) : rhs.rhs.includes(AGENT_HOST_GATE_MARKER)) continue;
+      return rhs.rhs;
+    }
+    catch {
+      // A backup from another build or an unreadable backup cannot supply an RHS.
+    }
+  }
 }
 
 /**
  * @returns {{ source: string, changed: boolean, rhs?: string }}
  */
-export function guardAgentHostTopology(source, label) {
+export function guardAgentHostTopology(source, label, file) {
   if (!hasAgentHostTopology(source) || isAgentHostTopologyGuarded(source)) return { source, changed: false };
-  const { start, end, rhs } = locateTopologyRhs(source, label);
-  const wrapped = `(/*${TOPOLOGY_MARKER}*/globalThis.${TOPOLOGY_MARKER}?globalThis.${TOPOLOGY_MARKER}(${rhs}):${rhs})`;
+  const { start, end, rhs: current } = locateTopologyRhs(source, label);
+  const rhs = current === `false${AGENT_HOST_GATE_MARKER}`
+    ? recoverTopologyRhs(file, source, start, end, label) ?? 'true'
+    : current;
+  const wrapped = rhs.startsWith(`(/*${TOPOLOGY_MARKER}*/`) ? rhs
+    : `(/*${TOPOLOGY_MARKER}*/globalThis.${TOPOLOGY_MARKER}?globalThis.${TOPOLOGY_MARKER}(${rhs}):${rhs})`;
   const out = source.slice(0, start) + wrapped + source.slice(end);
   // 局部校验: 同一位置重新解析应恰好覆盖 wrapped, 后续代码 (日志调用) 原样保留
   const verify = parseExpressionAt(out, start, `${label} (topology guarded)`, true);

@@ -35,7 +35,8 @@ export class OpenAIChatProvider implements LLMProvider {
 
   async* stream(request: LLMStreamRequest): AsyncIterable<LLMStreamEvent> {
     const diagnostics = createTransformDiagnostics('openai-chat', request.messages.length)
-    const transformed = transformMessages(request.messages, 'openai-chat', diagnostics, request.model)
+    const advertisedToolNames = request.tools?.length ? new Set(request.tools.map(t => t.name)) : undefined
+    const transformed = transformMessages(request.messages, 'openai-chat', diagnostics, request.model, advertisedToolNames)
     if (hasTransformMutations(diagnostics)) {
       logger.debug({
         provider: 'openai-chat',

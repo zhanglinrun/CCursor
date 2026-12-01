@@ -12,8 +12,9 @@ import { EXTENSION_VERSION, isNewerVersion } from '../version'
 import { ensureI18nFile, getI18nPayload, getI18nStatus, setI18nEnabled } from './config/i18nStore'
 import { ensureProvidersFile } from './config/providersStore'
 import { ensureRoutesFile, loadRoutes, requestByokMode } from './config/routesStore'
+import { pruneStaleBlobs } from './database/blobs'
 import { closeAgentDatabase, initDatabase } from './database/sqlite'
-import { enterWindowContext, logger, setLogBroadcast, setLogPush, setLogSubscriberCheck } from './logger'
+import { enterWindowContext, logger, parseLogLevel, removeWindowLogLevel, setFileLoggingActive, setLogBroadcast, setLogPush, setLogSubscriberCheck, setWindowLogLevel } from './logger'
 import { initRuntimeConfig } from './runtime-config'
 import routes from './services'
 
@@ -33,6 +34,32 @@ const TRACE_PATHS = new Set([
 ])
 
 let app: any = null
+let staleBlobPruneTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearStaleBlobPruneTimer(): void {
+  if (staleBlobPruneTimer) {
+    clearTimeout(staleBlobPruneTimer)
+    staleBlobPruneTimer = null
+  }
+}
+
+function scheduleStaleBlobPrune(): void {
+  clearStaleBlobPruneTimer()
+  if (process.env.VITEST)
+    return
+  staleBlobPruneTimer = setTimeout(() => {
+    staleBlobPruneTimer = null
+    if (!app)
+      return
+    void pruneStaleBlobs().then((deleted) => {
+      if (deleted > 0)
+        logger.info({ deleted }, '[DB] pruned stale agent_blobs')
+    }).catch((err) => {
+      logger.debug({ error: (err as Error).message }, '[DB] stale blob prune skipped')
+    })
+  }, 10_000)
+  staleBlobPruneTimer.unref?.()
+}
 
 export function isLoopbackAddress(address: string | undefined): boolean {
   if (!address)
@@ -328,11 +355,15 @@ export async function startServer(opts: StartServerOptions): Promise<{ host: str
 
   // Extension host SSE 订阅 — per-windowId 日志流
   server.get('/byok/log-stream', async (req, reply) => {
-    const wid = Number((req.query as any).windowId)
+    const query = req.query as { windowId?: unknown, level?: unknown }
+    const wid = Number(query.windowId)
     if (Number.isNaN(wid)) {
       reply.code(400).send({ error: 'windowId required' })
       return
     }
+    const level = parseLogLevel(query.level)
+    if (level)
+      setWindowLogLevel(wid, level)
     if (!logStreams.has(wid))
       logStreams.set(wid, new Set())
     logStreams.get(wid)!.add(reply)
@@ -343,8 +374,25 @@ export async function startServer(opts: StartServerOptions): Promise<{ host: str
     reply.hijack()
 
     req.raw.on('close', () => {
-      logStreams.get(wid)?.delete(reply)
+      const streams = logStreams.get(wid)
+      streams?.delete(reply)
+      if (!streams || streams.size === 0)
+        removeWindowLogLevel(wid)
     })
+  })
+
+  // Extension host 窗口日志级别同步（Output 面板切换 Debug/Trace 或开关文件日志时热更新）
+  server.post('/byok/log-level', async (req, reply) => {
+    if (req.headers.origin || !isLoopbackAddress(req.socket.remoteAddress))
+      return reply.code(403).send({ error: 'only local extension hosts may update log level' })
+    const body = (req.body ?? {}) as { windowId?: unknown, level?: unknown, fileLogEnabled?: unknown }
+    const wid = Number(body.windowId)
+    const level = parseLogLevel(body.level)
+    if (!Number.isNaN(wid) && level)
+      setWindowLogLevel(wid, level)
+    if (typeof body.fileLogEnabled === 'boolean')
+      setFileLoggingActive(body.fileLogEnabled)
+    return { ok: true, effectiveLevel: logger.level }
   })
 
   // Renderer SSE 订阅 — refresh 事件推送 (BYOK mode / providers 变更时触发模型列表刷新)
@@ -482,6 +530,7 @@ export async function startServer(opts: StartServerOptions): Promise<{ host: str
     throw err
   }
   app = server
+  scheduleStaleBlobPrune()
   logger.info(`[SRV] listening at http://${host}:${port}`)
 
   return { host, port }
@@ -509,6 +558,7 @@ export function broadcastShutdown(takeoverVersion?: string): void {
 }
 
 export async function stopServer(takeoverVersion?: string): Promise<void> {
+  clearStaleBlobPruneTimer()
   if (!app)
     return
   const server = app

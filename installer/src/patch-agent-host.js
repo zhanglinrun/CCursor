@@ -133,37 +133,36 @@ export function prepareAgentHostPatch(paths, log) {
   entry = waited.source;
   patchedByFile.set(paths.agentHostMain, entry);
 
-  let websocketTargets = 0;
   for (const file of networkTargets) {
     const source = patchedByFile.get(file);
-    let next = source;
-    if (hasAgentWebSocketStack(next)) {
-      websocketTargets++;
-      next = disableAgentWebSocket(next, basename(file)).source;
-      log?.(`  Agent WebSocket disabled in content-matched chunk: ${basename(file)}`);
-    }
-    const http1 = guardAgentHttp1(next);
+    const http1 = guardAgentHttp1(source);
     if (http1.changed) {
-      next = http1.source;
+      patchedByFile.set(file, http1.source);
       log?.(`  Agent HTTP/1.1 transport guarded (BYOK → HTTP/1.1): ${basename(file)}`);
     }
-    patchedByFile.set(file, next);
   }
 
-  // Turn 路由守卫 (3.16.29+): BYOK 接管 RunSSE 时把 managed-local eligible 改走 connect。
-  // 3.16.29–3.18.25 在懒加载 chunk, 3.19.19+ 在 main.js —— 按内容扫描全部 dist 文件。
+  // Route and WebSocket selectors can live in lazy chunks without the network fingerprints.
   const distFiles = listDistJavaScript(paths).map(file => ({ file, source: patchedByFile.get(file) ?? readFileSync(file, 'utf-8') }));
   const { required: turnRouteRequired } = assertTurnRouteShape(distFiles);
   let turnRouteTargets = 0;
+  let websocketTargets = 0;
   for (const { file, source } of distFiles) {
-    if (!mayContainTurnRoute(source)) continue;
+    const websocket = hasAgentWebSocketStack(source);
+    if (!websocket && !mayContainTurnRoute(source)) continue;
     if (!originalByFile.has(file)) originalByFile.set(file, readFileSync(file, 'utf-8'));
-    const guarded = guardTurnRoute(source, basename(file));
+    let next = source;
+    if (websocket) {
+      websocketTargets++;
+      next = disableAgentWebSocket(next, basename(file)).source;
+      if (next !== source) log?.(`  Agent WebSocket disabled: ${basename(file)}`);
+    }
+    const guarded = guardTurnRoute(next, basename(file));
     if (guarded.changed || guarded.guarded) turnRouteTargets++;
     if (guarded.changed) {
-      patchedByFile.set(file, guarded.source);
-      log?.(`  Agent Host turn route guarded (BYOK → connect): ${basename(file)}`);
+      log?.(`  Agent Host local-loop routing guarded: ${basename(file)}`);
     }
+    if (guarded.source !== source) patchedByFile.set(file, guarded.source);
   }
 
   for (const [file, source] of patchedByFile) {
@@ -230,11 +229,13 @@ export function inspectAgentHostPatch(paths) {
   const router = Boolean(entry) && isNodeHttp11RouterPatched(entry, AGENT_HOST_ROUTER_MARKER);
   const wait = Boolean(entry) && hasActivateWait(entry);
 
-  // Turn 路由守卫: 存在 eligible 分支的文件必须全部已守卫
   let turnRouteRequired = false;
   let turnRoute = true;
+  const websocketTargets = [];
+  let websocketDisabled = true;
+  let distFiles = [];
   try {
-    const distFiles = listDistJavaScript(paths).map(file => ({ file, source: readFileSync(file, 'utf-8') }));
+    distFiles = listDistJavaScript(paths).map(file => ({ file, source: readFileSync(file, 'utf-8') }));
     turnRouteRequired = assertTurnRouteShape(distFiles).required;
     for (const { file, source } of distFiles) {
       if (mayContainTurnRoute(source) && !isTurnRouteGuarded(source, basename(file))) turnRoute = false;
@@ -244,30 +245,26 @@ export function inspectAgentHostPatch(paths) {
     turnRoute = false;
     errors.push(error.message);
   }
-  if (turnRouteRequired && !turnRoute) errors.push('turn route not guarded (managed-local eligible reachable under BYOK)');
+  if (turnRouteRequired && !turnRoute) errors.push('local-loop startup or turn routing guard needs an upgrade');
 
-  let networkTargets = [];
-  try { networkTargets = findAgentHostNetworkTargets(paths); }
-  catch (error) { errors.push(error.message); }
-  if (networkTargets.length === 0) errors.push('network transport chunk not found');
-
-  const websocketTargets = [];
-  let websocketDisabled = true;
+  const networkTargets = [];
   let http1Guarded = true;
-  for (const file of networkTargets) {
-    try {
-      const source = readFileSync(file, 'utf-8');
+  for (const { file, source } of distFiles) {
+    if (isAgentHostNetworkSource(source)) {
+      networkTargets.push(file);
       if (!isHttp1GuardPatched(source)) http1Guarded = false;
-      if (!hasAgentWebSocketStack(source)) continue;
-      websocketTargets.push(file);
+    }
+    if (!hasAgentWebSocketStack(source)) continue;
+    websocketTargets.push(file);
+    try {
       if (!isAgentWebSocketDisabled(source, basename(file))) websocketDisabled = false;
     }
     catch (error) {
       websocketDisabled = false;
-      http1Guarded = false;
       errors.push(error.message);
     }
   }
+  if (networkTargets.length === 0) errors.push('network transport chunk not found');
 
   const fullyPatched = packageValid && entryValid && router && wait && turnRoute && http1Guarded
     && networkTargets.length > 0 && websocketDisabled && errors.length === 0;
